@@ -109,6 +109,10 @@ struct PlannedStream {
     std::optional<PlannedStreamIndex> aliasStream;
     /// Byte offset in the backing stream.
     size_t aliasOffset = 0;
+    /// Byte offset of a @c Stored stream's data from the start of its chunk.
+    /// The plan holds no address, so binding adds the chunk's address. An
+    /// empty stream has no data, so its offset is 0 and it gets no address.
+    size_t storedOffset = 0;
 
     bool operator==(const PlannedStream&) const = delete;
 };
@@ -157,6 +161,28 @@ struct PlannedChunk {
 };
 
 /**
+ * The chunks of one frame in a plan. The chunks of a frame are adjacent, and
+ * its final outputs follow those of the frames before it. Every chunk of a
+ * frame contributes to each of the frame's final outputs.
+ */
+struct PlannedFrame {
+    /// Range of @c DecodePlan::chunks holding this frame's chunks.
+    IndexRange chunks;
+    /// Position of the frame's first final output among the plan's final
+    /// outputs.
+    size_t firstFinalOutput;
+    /// The frame's @c PreparedGpuChunkView::frameIndex.
+    size_t frameIndex;
+
+    bool operator==(const PlannedFrame& other) const
+    {
+        return chunks == other.chunks
+                && firstFinalOutput == other.firstFinalOutput
+                && frameIndex == other.frameIndex;
+    }
+};
+
+/**
  * Decode graph for a batch of prepared chunks.
  *
  * Records refer to each other by index. Input, output, and dependency lists
@@ -166,7 +192,8 @@ struct PlannedChunk {
  * Codec runs are grouped by chunk in chunk execution order.
  * A final @c Destination stream is written directly by its producer codec run;
  * a final @c Stored or @c StreamRef stream must be copied to the caller's
- * output.
+ * output. Each frame has its own final outputs, numbered across the batch in
+ * frame order.
  */
 struct DecodePlan {
     /// Stream metadata, grouped by chunk and slot-indexed within each chunk.
@@ -179,6 +206,16 @@ struct DecodePlan {
     std::vector<PlannedCodecRunIndex> codecRunIndices;
     /// One entry per input chunk, in batch order.
     std::vector<PlannedChunk> chunks;
+    /// One entry per frame, in batch order.
+    std::vector<PlannedFrame> frames;
+
+    /// Number of final outputs of every frame together.
+    size_t numFinalOutputs() const
+    {
+        return frames.empty() ? 0
+                              : frames.back().firstFinalOutput
+                        + numFinalOutputsOf(frames.back().chunks.begin);
+    }
 
     /// Input streams of @p codecRun, in decoder argument order.
     poly::span<const PlannedStreamIndex> inputsOf(

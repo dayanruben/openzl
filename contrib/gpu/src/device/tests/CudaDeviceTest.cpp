@@ -163,8 +163,8 @@ TEST(CudaDeviceTest, BranchesStartAfterTheWorkOfTheirStream)
     ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
     const DevicePtr<std::byte> source_d = deviceAlloc<std::byte>(4);
     const DevicePtr<std::byte> copies_d = deviceAlloc<std::byte>(8);
-    ZL_CUDA_CHECK(cudaMemset(source_d.get(), 0, 4));
-    ZL_CUDA_CHECK(cudaMemset(copies_d.get(), 0, 8));
+    ZL_CUDA_CHECK(cudaMemsetAsync(source_d.get(), 0, 4, native));
+    ZL_CUDA_CHECK(cudaMemsetAsync(copies_d.get(), 0, 8, native));
     ZL_CUDA_CHECK(cudaLaunchHostFunc(native, holdStream, nullptr));
     ZL_CUDA_CHECK(cudaMemsetAsync(source_d.get(), 7, 4, native));
     std::vector<Stream> branches;
@@ -199,7 +199,7 @@ TEST(CudaDeviceTest, StreamWaitsForEveryBranchAfterJoin)
     std::optional<Stream> stream;
     ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
     const DevicePtr<std::byte> outputs_d = deviceAlloc<std::byte>(8);
-    ZL_CUDA_CHECK(cudaMemset(outputs_d.get(), 0, 8));
+    ZL_CUDA_CHECK(cudaMemsetAsync(outputs_d.get(), 0, 8, native));
     std::vector<Stream> branches;
 
     ASSERT_FALSE(ZL_isError(stream->fork(2, branches)));
@@ -288,6 +288,21 @@ TEST(CudaDeviceTest, AllocatesNothingForZeroBytes)
 
     EXPECT_EQ(ptr_d, nullptr);
     stream.deallocate(ptr_d);
+}
+
+TEST(CudaDeviceTest, ReportsAFailedAllocationAndLeavesNoCudaError)
+{
+    // The device cannot hold this many bytes. The report carries the failure,
+    // so the runtime's last error must stay clear.
+    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    ASSERT_NE(device, nullptr);
+    const Stream stream = device->defaultStream();
+    void* ptr_d         = nullptr;
+
+    const ZL_Report result = stream.allocate(size_t{ 1 } << 60, 1, ptr_d);
+
+    EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_allocation);
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
 }
 
 TEST(CudaDeviceTest, WrapsAStreamOfTheCurrentDevice)

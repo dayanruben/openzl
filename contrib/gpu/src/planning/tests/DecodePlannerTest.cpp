@@ -88,6 +88,7 @@ class PreparedHostFrame {
                 throw Exception("missing decoded frame header");
             }
             dctxs_.push_back(std::move(dctx));
+            chunkOffsets_.push_back(offset);
             transformHeaders_.emplace_back(
                     offset + chunk.chunkHeaderSize, header->totalTHSize);
             offset += chunk.chunkSize;
@@ -101,6 +102,7 @@ class PreparedHostFrame {
             views_.push_back(
                     {
                             .dctx               = dctxs_[i].get(),
+                            .chunkStart         = bytes + chunkOffsets_[i],
                             .transformHeaders_h = { bytes + headerOffset,
                                                     headerSize },
                     });
@@ -115,6 +117,7 @@ class PreparedHostFrame {
    private:
     std::string frame_;
     std::vector<DCtx> dctxs_;
+    std::vector<size_t> chunkOffsets_;
     std::vector<std::pair<size_t, size_t>> transformHeaders_;
     std::vector<PreparedGpuChunkView> views_;
 };
@@ -560,6 +563,19 @@ TEST(DecodePlannerTest, RecordsCodecRunsInFrameExecutionOrder)
     }
 }
 
+TEST(DecodePlannerTest, FindsNoPlanningBytesForCodecsThatReadNone)
+{
+    // The float frame's nodes are float_deconstruct, constant, and conversion,
+    // whose planners read no planning bytes. This fails if the search finds
+    // bytes for a codec that did not ask for them.
+    PreparedHostFrame prepared{ makeFloatFrame() };
+
+    for (const PreparedGpuChunkView& chunk : prepared.views()) {
+        EXPECT_TRUE(
+                findStoredPlanningBytes(*chunk.dctx, chunk.chunkStart).empty());
+    }
+}
+
 TEST(DecodePlannerTest, RejectsUnsupportedCodec)
 {
     // This fails if an unsupported codec returns the wrong error.
@@ -603,6 +619,20 @@ TEST(DecodePlannerTest, RejectsNullDecodeContext)
             ZL_ErrorCode_parameter_invalid);
 }
 
+TEST(DecodePlannerTest, RejectsANullChunkStart)
+{
+    // The plan records stored streams as offsets from the chunk start. This
+    // fails if a chunk without a start is planned.
+    PreparedHostFrame prepared{ makeStoredOutputFrame() };
+    std::vector<PreparedGpuChunkView> chunks{ prepared.views().begin(),
+                                              prepared.views().end() };
+    chunks.front().chunkStart = nullptr;
+
+    EXPECT_EQ(
+            ZL_errorCode(planDecode(chunks).report()),
+            ZL_ErrorCode_parameter_invalid);
+}
+
 TEST(DecodePlannerTest, RejectsAnEmptyChunkList)
 {
     // This fails if planning no chunks returns an empty plan, which would
@@ -612,21 +642,57 @@ TEST(DecodePlannerTest, RejectsAnEmptyChunkList)
             ZL_ErrorCode_parameter_invalid);
 }
 
-TEST(DecodePlannerTest, RejectsChunksOfMoreThanOneFrame)
+TEST(DecodePlannerTest, PlansEachFrameWithItsOwnFinalOutputs)
 {
-    // This fails if chunks of two frames share one plan, where their final
-    // outputs would share output indexes and land in the same buffers.
+    // The frames have different output types and sizes. This fails if a
+    // frame's chunks are checked against another frame's header, or if two
+    // frames share a final output.
+    PreparedHostFrame floats{ makeFloatFrame() };
+    PreparedHostFrame serial{ makeStoredOutputFrame() };
+    PreparedHostFrame numeric{ makeReferencedOutputFrame() };
+    std::vector<PreparedGpuChunkView> chunks;
+    size_t frameIndex = 0;
+    for (const PreparedHostFrame* frame : { &floats, &serial, &numeric }) {
+        for (PreparedGpuChunkView view : frame->views()) {
+            view.frameIndex = frameIndex;
+            chunks.push_back(view);
+        }
+        ++frameIndex;
+    }
+
+    const DecodePlan plan = planOrThrow(chunks);
+
+    const size_t n = kChunkSizes.size();
+    const std::vector<PlannedFrame> expected{
+        { .chunks           = { .begin = 0, .count = n },
+          .firstFinalOutput = 0,
+          .frameIndex       = 0 },
+        { .chunks           = { .begin = n, .count = 1 },
+          .firstFinalOutput = 1,
+          .frameIndex       = 1 },
+        { .chunks           = { .begin = n + 1, .count = 1 },
+          .firstFinalOutput = 2,
+          .frameIndex       = 2 },
+    };
+    EXPECT_EQ(plan.frames, expected);
+    EXPECT_EQ(plan.numFinalOutputs(), 3);
+}
+
+TEST(DecodePlannerTest, RejectsFramesOutOfOrder)
+{
+    // A frame index that goes down could split the chunks of one frame, whose
+    // output must be one buffer with the chunks in order.
     PreparedHostFrame first{ makeStoredOutputFrame() };
     PreparedHostFrame second{ makeStoredOutputFrame() };
     std::vector<PreparedGpuChunkView> chunks{
         first.views().front(),
         second.views().front(),
     };
-    chunks.back().frameIndex = 1;
+    chunks.front().frameIndex = 1;
 
     EXPECT_EQ(
             ZL_errorCode(planDecode(chunks).report()),
-            ZL_ErrorCode_temporaryLibraryLimitation);
+            ZL_ErrorCode_parameter_invalid);
 }
 
 /// @returns The message of the error that planning @p chunks returns.

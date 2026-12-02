@@ -19,9 +19,15 @@ cpp_library(
         "float_parses.cpp",
         "frame_factory.cpp",
         "frame_verifier.cpp",
+        "graph_builders.cpp",
+        "int_parses.cpp",
+        "mixed_workload.cpp",
         "multichunk_frame.cpp",
         "nimble_graph.cpp",
         "nimble_workloads.cpp",
+        "parse_plan.cpp",
+        "u64_workloads.cpp",
+        "zstd_workloads.cpp",
     ],
     headers = relative_headers([
         "bytes.h",
@@ -29,9 +35,15 @@ cpp_library(
         "float_parses.h",
         "frame_factory.h",
         "frame_verifier.h",
+        "graph_builders.h",
+        "int_parses.h",
+        "mixed_workload.h",
         "multichunk_frame.h",
         "nimble_graph.h",
         "nimble_workloads.h",
+        "parse_plan.h",
+        "u64_workloads.h",
+        "zstd_workloads.h",
     ])
     | {
         header: header
@@ -41,9 +53,15 @@ cpp_library(
             "float_parses.h",
             "frame_factory.h",
             "frame_verifier.h",
+            "graph_builders.h",
+            "int_parses.h",
+            "mixed_workload.h",
             "multichunk_frame.h",
             "nimble_graph.h",
             "nimble_workloads.h",
+            "parse_plan.h",
+            "u64_workloads.h",
+            "zstd_workloads.h",
         ]
     },
     header_namespace = "",
@@ -62,9 +80,15 @@ cpp_library(
         "float_parses.h",
         "frame_factory.h",
         "frame_verifier.h",
+        "graph_builders.h",
+        "int_parses.h",
+        "mixed_workload.h",
         "multichunk_frame.h",
         "nimble_graph.h",
         "nimble_workloads.h",
+        "parse_plan.h",
+        "u64_workloads.h",
+        "zstd_workloads.h",
     ]),
     header_namespace = "",
     exported_deps = [":testkit"],
@@ -81,6 +105,18 @@ cpp_library(
     exported_deps = ["../src/device:device"],
 )
 
+# Parses a frame that has only a host copy, for the decompression tests.
+cpp_library(
+    # @autodeps-skip
+    name = "host_frame",
+    headers = relative_headers(["host_frame.h"]),
+    header_namespace = "",
+    exported_deps = [
+        "../src/decompress:decompress",
+        "../src/device:device",
+    ],
+)
+
 # A frame staged for planning on the host memory device, as decompressChunks
 # stages it, for the binding and executor tests.
 cpp_library(
@@ -89,7 +125,10 @@ cpp_library(
     srcs = ["staged_host_frame.cpp"],
     headers = relative_headers(["staged_host_frame.h"]),
     header_namespace = "",
-    deps = [":host_memory_device"],
+    deps = [
+        ":host_frame",
+        ":host_memory_device",
+    ],
     exported_deps = [
         "../src/decompress:decompress",
         "../src/device:device",
@@ -148,8 +187,8 @@ cpp_unittest(
 
 # Checks that Nimble's numeric graph still writes each ladder step's graph. Core
 # selector heuristics choose that graph, so a heuristic change in core can fail
-# this test with nothing wrong. CI skips it. Run it by hand when the ladder is
-# regenerated or the census changes.
+# this test with nothing wrong. CI skips it. Run it by hand when the ladder
+# changes.
 cpp_unittest(
     # @autodeps-skip
     name = "f32_ladder_nimble_test",
@@ -212,6 +251,78 @@ cpp_unittest(
     deps = [
         "../../..:zstronglib",
         "../../../cpp:openzl_cpp",
+        "fbsource//third-party/googletest:gtest",
+        ":testkit",
+    ],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "mixed_workload_test",
+    srcs = ["tests/MixedWorkloadTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
+        "../../../cpp:openzl_cpp",
+        "fbsource//third-party/googletest:gtest",
+        ":testkit",
+    ],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "zstd_workloads_test",
+    srcs = ["tests/ZstdWorkloadsTest.cpp"],
+    network_access = network_access_utils.none(),
+    supports_static_listing = False,
+    deps = [
+        "../../../cpp:openzl_cpp",
+        "fbsource//third-party/googletest:gtest",
+        ":f32_ladder_test_util",
+        ":testkit",
+    ],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "u64_workloads_test",
+    srcs = ["tests/U64WorkloadsTest.cpp"],
+    network_access = network_access_utils.none(),
+    supports_static_listing = False,
+    deps = [
+        "../../../cpp:openzl_cpp",
+        "fbsource//third-party/googletest:gtest",
+        ":f32_ladder_test_util",
+        ":testkit",
+    ],
+)
+
+# Checks that Nimble's numeric graph still writes each 64-bit workload's graph.
+# Core selector heuristics choose that graph, so a heuristic change in core can
+# fail this test with nothing wrong. CI skips it. Run it by hand when the
+# workloads change.
+cpp_unittest(
+    # @autodeps-skip
+    name = "u64_workloads_nimble_test",
+    srcs = ["tests/U64WorkloadsNimbleTest.cpp"],
+    labels = [
+        "manual",
+        ci.skip_target(),
+    ],
+    network_access = network_access_utils.none(),
+    supports_static_listing = False,
+    deps = [
+        "fbsource//third-party/googletest:gtest",
+        ":f32_ladder_test_util",
+        ":testkit",
+    ],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "int_parses_test",
+    srcs = ["tests/IntParsesTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
         "fbsource//third-party/googletest:gtest",
         ":testkit",
     ],

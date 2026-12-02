@@ -14,6 +14,7 @@
 #include "openzl/common/wire_format.h"
 #include "openzl/cpp/poly/Span.hpp"
 #include "openzl/decompress/dctx2.h"
+#include "openzl/dict/dict_constants.h"
 #include "openzl/shared/overflow.h"
 #include "openzl/zl_data.h"
 #include "openzl/zl_decompress.h"
@@ -260,6 +261,7 @@ class ChunkPlanner {
 
         const ZL_Data* const data = ZL_DCtx_getConstStream(&dctx_, streamSlot);
         ZL_ERR_IF_NULL(data, corruption);
+        ZL_TRY_LET_CONST(size_t, storedOffset, storedOffsetOf(*data));
         size_t stringLengthsBytes = 0;
         if (ZL_Data_type(data) == ZL_Type_string) {
             ZL_ERR_IF(
@@ -282,7 +284,25 @@ class ChunkPlanner {
                             .stringLengthsBytes = stringLengthsBytes,
                     },
                     .storageClass = StorageClass::Stored,
+                    .storedOffset = storedOffset,
                 });
+    }
+
+    /**
+     * The offset of @p data's bytes from the start of the chunk. Core points
+     * every stored stream into the chunk that the context was prepared from,
+     * so an address before the chunk means the context is broken.
+     */
+    ZL_Report storedOffsetOf(const ZL_Data& data) const
+    {
+        ZL_RESULT_DECLARE_SCOPE_REPORT(&dctx_);
+        if (ZL_Data_contentSize(&data) == 0) {
+            return ZL_returnValue(0);
+        }
+        const auto start = reinterpret_cast<uintptr_t>(chunk_.chunkStart);
+        const auto bytes = reinterpret_cast<uintptr_t>(ZL_Data_rPtr(&data));
+        ZL_ERR_IF_LT(bytes, start, logicError);
+        return ZL_returnValue(static_cast<size_t>(bytes - start));
     }
 
     /**
@@ -298,15 +318,19 @@ class ChunkPlanner {
         // Step 1: Validate the node index.
         ZL_ERR_IF_GE(nodeIndex, VECTOR_SIZE(header.nodes), corruption);
 
-        // Step 2: Find the planner for the node's transform.
+        // Step 2: Find the codec planner for the node's transform.
         const DFH_NodeInfo* const nodes = VECTOR_DATA(header.nodes);
         if (nodes == nullptr) {
             ZL_ERR(corruption);
         }
         const DFH_NodeInfo& node = *(nodes + nodeIndex);
-        CodecDecodePlanningFn* const planner =
-                findCodecDecodePlanner(node.trpid, header.formatVersion);
-        if (planner == nullptr) {
+        if (node.dictIdx != ZL_DICT_INDEX_NONE) {
+            ZL_ERR(temporaryLibraryLimitation,
+                   "GPU decoding does not support dictionaries yet");
+        }
+        const DecodeCodecPlanner* const codecPlanner =
+                findDecodeCodecPlanner(node.trpid, header.formatVersion);
+        if (codecPlanner == nullptr) {
             ZL_ERR(temporaryLibraryLimitation);
         }
 
@@ -330,7 +354,10 @@ class ChunkPlanner {
 
         // Step 7: Ask the codec planner for each output's properties.
         ZL_ERR_IF_ERR(planCodecOutputs(
-                node, header.formatVersion, *planner, codecHeader));
+                node,
+                header.formatVersion,
+                *codecPlanner->planOutputs,
+                codecHeader));
 
         // Step 8: Validate and record the output streams.
         ZL_TRY_LET_CONST(
@@ -364,6 +391,15 @@ class ChunkPlanner {
                 "Graph inconsistency: Output stream depends on another output "
                 "stream");
         return ZL_returnValue(inputBase + numInputs);
+    }
+
+    /// The planning bytes of the stream in @p streamSlot, if any.
+    StreamPlanningBytes planningBytesOf(ZL_IDType streamSlot) const
+    {
+        if (streamSlot >= chunk_.streamPlanningBytes_h.size()) {
+            return {};
+        }
+        return chunk_.streamPlanningBytes_h[streamSlot];
     }
 
     /**
@@ -401,10 +437,14 @@ class ChunkPlanner {
             ZL_ERR_IF(planned.consumerCodecRun.has_value(), corruption);
             planned.consumerCodecRun = consumingCodecRun;
             plan_.streamIndices.push_back(index);
+            const StreamPlanningBytes planningBytes =
+                    planningBytesOf(streamSlot);
             planningInputs_.push_back(
                     {
                             .shape            = planned.shape,
                             .availableStorage = planned.storageSize,
+                            .planningPrefix_h = planningBytes.prefix_h,
+                            .planningSuffix_h = planningBytes.suffix_h,
                     });
         }
         return ZL_WRAP_VALUE(inputs);
@@ -636,37 +676,58 @@ class ChunkPlanner {
     std::vector<CodecDecodeOutputPlan> outputPlans_;
 };
 
-/** Checks that every chunk in @p chunks belongs to the same frame. */
-ZL_Report checkOneFrame(poly::span<const PreparedGpuChunkView> chunks)
+/**
+ * Checks that the frames of @p chunks come in increasing frame index, so the
+ * chunks of each frame are adjacent.
+ */
+ZL_Report checkFrameOrder(poly::span<const PreparedGpuChunkView> chunks)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    for (const PreparedGpuChunkView& chunk : chunks) {
-        ZL_ERR_IF_NE(
-                chunk.frameIndex,
-                chunks.front().frameIndex,
-                temporaryLibraryLimitation,
-                "planDecode: a plan holds the chunks of one frame");
+    for (size_t c = 1; c < chunks.size(); ++c) {
+        ZL_ERR_IF_LT(
+                chunks[c].frameIndex,
+                chunks[c - 1].frameIndex,
+                parameter_invalid,
+                "planDecode: frames must come in increasing frame index");
     }
     return ZL_returnSuccess();
 }
 
+/// Groups the planned chunks of @p plan into frames by their frame index.
+void planFrames(DecodePlan& plan, poly::span<const PreparedGpuChunkView> chunks)
+{
+    for (size_t c = 0; c < chunks.size(); ++c) {
+        if (!plan.frames.empty()
+            && plan.frames.back().frameIndex == chunks[c].frameIndex) {
+            ++plan.frames.back().chunks.count;
+            continue;
+        }
+        const size_t firstFinalOutput = plan.numFinalOutputs();
+        plan.frames.push_back(
+                { .chunks           = { .begin = c, .count = 1 },
+                  .firstFinalOutput = firstFinalOutput,
+                  .frameIndex       = chunks[c].frameIndex });
+    }
+}
+
 /**
- * Checks every final output against the frame header, as core does when it
- * appends each chunk's output.
+ * Checks every final output of @p frame against its frame header, as core
+ * does when it appends each chunk's output.
  *
- * Every chunk must have the same number of final outputs. Each chunk's
- * contribution must have the frame's output type and the same element width
- * as the first chunk's, a numeric output must have a width that core accepts,
- * and the contributions must add up to the frame's declared size. @p plan
- * holds at least one chunk.
+ * Every chunk of the frame must have the same number of final outputs. Each
+ * chunk's contribution must have the frame's output type and the same element
+ * width as the first chunk's, a numeric output must have a width that core
+ * accepts, and the contributions must add up to the frame's declared size.
  */
 ZL_Report checkFinalOutputsAgainstFrame(
         const DecodePlan& plan,
+        const PlannedFrame& frame,
         const ZL_FrameInfo* frameInfo)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    for (size_t outputIndex = 0; outputIndex < plan.chunks.at(0).numOutputs;
-         ++outputIndex) {
+    const size_t first      = frame.chunks.begin;
+    const size_t numOutputs = plan.numFinalOutputsOf(first);
+    for (size_t outputIndex = 0; outputIndex < numOutputs; ++outputIndex) {
         const int outputId = static_cast<int>(outputIndex);
         ZL_TRY_LET_CONST(
                 size_t,
@@ -677,7 +738,7 @@ ZL_Report checkFinalOutputsAgainstFrame(
                 declaredSize,
                 ZL_FrameInfo_getDecompressedSize(frameInfo, outputId));
         const size_t eltWidth =
-                plan.streams.at(plan.finalOutputOf(0, outputIndex))
+                plan.streams.at(plan.finalOutputOf(first, outputIndex))
                         .shape.eltWidth;
         // Core accepts only these widths for numeric streams.
         ZL_ERR_IF(
@@ -686,11 +747,11 @@ ZL_Report checkFinalOutputsAgainstFrame(
                 streamParameter_invalid,
                 "Numeric must be width 1, 2, 4, or 8");
         size_t totalSize = 0;
-        for (size_t chunkIndex = 0; chunkIndex < plan.chunks.size();
+        for (size_t chunkIndex = first; chunkIndex < first + frame.chunks.count;
              ++chunkIndex) {
             ZL_ERR_IF_NE(
                     plan.chunks.at(chunkIndex).numOutputs,
-                    plan.chunks.at(0).numOutputs,
+                    numOutputs,
                     corruption,
                     "Chunks disagree on the number of final outputs");
             const PlannedStream& output = plan.streams.at(
@@ -731,13 +792,14 @@ Result<DecodePlan> planDecode(poly::span<const PreparedGpuChunkView> chunks)
             chunks.empty(), parameter_invalid, "planDecode: no chunks to plan");
     for (const PreparedGpuChunkView& chunk : chunks) {
         ZL_ERR_IF_NULL(chunk.dctx, parameter_invalid);
+        ZL_ERR_IF_NULL(chunk.chunkStart, parameter_invalid);
     }
     // The frame checks run without a context, and their reports are returned
     // unchanged. Forwarding them would move their messages into the context,
     // which Result<T> drops.
-    const ZL_Report oneFrame = checkOneFrame(chunks);
-    if (ZL_isError(oneFrame)) {
-        return oneFrame;
+    const ZL_Report frameOrder = checkFrameOrder(chunks);
+    if (ZL_isError(frameOrder)) {
+        return frameOrder;
     }
     try {
         DecodePlan result;
@@ -747,19 +809,78 @@ Result<DecodePlan> planDecode(poly::span<const PreparedGpuChunkView> chunks)
             ChunkPlanner planner{ chunkIndex, chunks[chunkIndex], result };
             ZL_ERR_IF_ERR(planner.planChunk());
         }
-        const DFH_Struct* const header = DCtx_getFrameHeader(dctx);
-        if (header == nullptr) {
-            ZL_ERR(logicError);
-        }
-        const ZL_Report frameCheck =
-                checkFinalOutputsAgainstFrame(result, header->frameinfo);
-        if (ZL_isError(frameCheck)) {
-            return frameCheck;
+        planFrames(result, chunks);
+        for (const PlannedFrame& frame : result.frames) {
+            const DFH_Struct* const header =
+                    DCtx_getFrameHeader(chunks[frame.chunks.begin].dctx);
+            if (header == nullptr) {
+                ZL_ERR(logicError);
+            }
+            const ZL_Report frameCheck = checkFinalOutputsAgainstFrame(
+                    result, frame, header->frameinfo);
+            if (ZL_isError(frameCheck)) {
+                return frameCheck;
+            }
         }
         return result;
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation);
     }
+}
+
+std::vector<StoredPlanningBytes> findStoredPlanningBytes(
+        const ZL_DCtx& dctx,
+        const void* chunkStart)
+{
+    std::vector<StoredPlanningBytes> found;
+    const DFH_Struct* const header = DCtx_getFrameHeader(&dctx);
+    if (header == nullptr) {
+        return found;
+    }
+    const DFH_NodeInfo* const nodes = VECTOR_DATA(header->nodes);
+    if (nodes == nullptr) {
+        return found;
+    }
+    const size_t numStreams = ZL_DCtx_getNumStreams(&dctx);
+    for (size_t n = 0; n < VECTOR_SIZE(header->nodes); ++n) {
+        const DFH_NodeInfo& node = *(nodes + n);
+        const DecodeCodecPlanner* const planner =
+                findDecodeCodecPlanner(node.trpid, header->formatVersion);
+        if (planner == nullptr
+            || (planner->planningPrefixBytes == 0
+                && planner->planningSuffixBytes == 0)) {
+            continue;
+        }
+        const size_t begin = node.inputStreamBaseIdx;
+        const size_t end   = begin + node.numInputStreams;
+        for (size_t slot = begin; slot < end && slot < numStreams; ++slot) {
+            const auto id = static_cast<ZL_IDType>(slot);
+            if (DCTX_getStreamProducerNodeIdx(&dctx, id) != ZL_PRODUCER_STORE) {
+                continue;
+            }
+            const ZL_Data* const data = ZL_DCtx_getConstStream(&dctx, id);
+            if (data == nullptr) {
+                continue;
+            }
+            const size_t size = ZL_Data_contentSize(data);
+            const auto start  = reinterpret_cast<uintptr_t>(chunkStart);
+            const auto bytes  = reinterpret_cast<uintptr_t>(ZL_Data_rPtr(data));
+            if (size == 0 || bytes < start) {
+                continue;
+            }
+            const size_t offset = bytes - start;
+            const size_t prefix = std::min(planner->planningPrefixBytes, size);
+            const size_t suffix = std::min(planner->planningSuffixBytes, size);
+            found.push_back(
+                    {
+                            .slot   = id,
+                            .prefix = { .offset = offset, .size = prefix },
+                            .suffix = { .offset = offset + size - suffix,
+                                        .size   = suffix },
+                    });
+        }
+    }
+    return found;
 }
 
 } // namespace openzl::gpu

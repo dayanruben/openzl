@@ -27,6 +27,19 @@
 namespace openzl::gpu {
 namespace {
 
+/// Launches @p decode, whose one final output goes to @p dst_d.
+ZL_Report launchDecodeInto(
+        const Stream& stream,
+        const PlannedDecode& decode,
+        poly::span<const void* const> chunks_d,
+        void* dst_d,
+        size_t dstCapacity)
+{
+    const poly::span<std::byte> output{ static_cast<std::byte*>(dst_d),
+                                        dstCapacity };
+    return launchDecode(stream, decode, chunks_d, { &output, 1 });
+}
+
 std::vector<std::string>& recordedEvents()
 {
     static std::vector<std::string> events;
@@ -240,6 +253,13 @@ class RecordingDevice final : public Device {
         }
         return ZL_returnSuccess();
     }
+
+    ZL_Report doCopyHostToDevice(poly::span<const HostToDeviceCopy>, void*)
+            override
+    {
+        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+        ZL_ERR(logicError, "The executor copies no host memory");
+    }
 };
 
 template <typename T>
@@ -304,7 +324,7 @@ TEST(DecodeExecutorTest, ChoosesEveryKernelWhilePlanning)
     EXPECT_EQ(device.events, expected);
 }
 
-TEST(DecodeExecutorTest, EnqueuesEachBatchInWaveOrder)
+TEST(DecodeExecutorTest, LaunchesEachBatchInWaveOrder)
 {
     // This fails if the batches change order, or if the workspace outlives
     // them.
@@ -316,10 +336,10 @@ TEST(DecodeExecutorTest, EnqueuesEachBatchInWaveOrder)
     std::vector<std::byte> dst(values.size() * sizeof(float));
     device.events.clear();
 
-    ZL_Report const result = enqueueDecode(
+    ZL_Report const result = launchDecodeInto(
             device.defaultStream(),
             decode,
-            frame.views(),
+            frame.chunks_d(),
             dst.data(),
             dst.size());
 
@@ -342,8 +362,8 @@ TEST(DecodeExecutorTest, EnqueuesEachBatchInWaveOrder)
 TEST(DecodeExecutorTest, AllocatesAndFreesEveryWorkspaceArena)
 {
     // Another allocator can lay out more than one workspace arena. This adds
-    // an arena that no requirement uses. It fails if enqueue allocates only
-    // one workspace arena, or frees fewer than it allocated.
+    // an arena that no requirement uses. It fails if launchDecode allocates
+    // only one workspace arena, or frees fewer than it allocated.
     std::vector<float> values;
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device;
@@ -355,10 +375,10 @@ TEST(DecodeExecutorTest, AllocatesAndFreesEveryWorkspaceArena)
     std::vector<std::byte> dst(values.size() * sizeof(float));
     device.events.clear();
 
-    ZL_Report const result = enqueueDecode(
+    ZL_Report const result = launchDecodeInto(
             device.defaultStream(),
             decode,
-            frame.views(),
+            frame.chunks_d(),
             dst.data(),
             dst.size());
 
@@ -383,10 +403,10 @@ TEST(DecodeExecutorTest, GivesEachBatchItsScratch)
     std::vector<std::byte> dst(values.size() * sizeof(float));
     device.events.clear();
 
-    ZL_Report const result = enqueueDecode(
+    ZL_Report const result = launchDecodeInto(
             device.defaultStream(),
             decode,
-            frame.views(),
+            frame.chunks_d(),
             dst.data(),
             dst.size());
 
@@ -421,10 +441,10 @@ TEST(DecodeExecutorTest, GivesEachVariantOfACodecItsOwnBatchAndScratch)
     std::vector<std::byte> dst(values.size() * sizeof(float));
     device.events.clear();
 
-    ZL_Report const result = enqueueDecode(
+    ZL_Report const result = launchDecodeInto(
             device.defaultStream(),
             decode,
-            frame.views(),
+            frame.chunks_d(),
             dst.data(),
             dst.size());
 
@@ -461,10 +481,10 @@ TEST(DecodeExecutorTest, JoinsTheBranchesWhenABatchThrows)
     recordingAnswers().throwSmall = true;
     device.events.clear();
 
-    ZL_Report const result = enqueueDecode(
+    ZL_Report const result = launchDecodeInto(
             device.defaultStream(),
             decode,
-            frame.views(),
+            frame.chunks_d(),
             dst.data(),
             dst.size());
 
@@ -482,7 +502,7 @@ TEST(DecodeExecutorTest, JoinsTheBranchesWhenABatchFails)
 {
     // The first batch of a two-batch wave fails. This fails if the executor
     // returns, or frees the workspace, before it joins the branches, or if it
-    // enqueues more work after the failure.
+    // launches more work after the failure.
     std::vector<float> values;
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device{ variantTable() };
@@ -492,10 +512,10 @@ TEST(DecodeExecutorTest, JoinsTheBranchesWhenABatchFails)
     recordingAnswers().failSmall = true;
     device.events.clear();
 
-    ZL_Report const result = enqueueDecode(
+    ZL_Report const result = launchDecodeInto(
             device.defaultStream(),
             decode,
-            frame.views(),
+            frame.chunks_d(),
             dst.data(),
             dst.size());
 
@@ -530,7 +550,7 @@ TEST(DecodeExecutorTest, PlanningRejectsARunThatNoKernelAccepts)
 TEST(DecodeExecutorTest, PlanningRejectsACodecThatTheDeviceLacks)
 {
     // float_deconstruct runs in the second wave. This fails if planning checks
-    // only the first wave, or leaves the check to enqueueDecode.
+    // only the first wave, or leaves the check to launchDecode.
     std::vector<float> values;
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device{ recordingTable(
@@ -571,16 +591,75 @@ TEST(DecodeExecutorTest, CopiesAStoredOutputIntoTheDestination)
             valueOf(planDecodeExecution(device, frame.views()));
     std::string dst(values.size(), '\0');
 
-    ZL_Report const result = enqueueDecode(
+    ZL_Report const result = launchDecodeInto(
             device.defaultStream(),
             decode,
-            frame.views(),
+            frame.chunks_d(),
             dst.data(),
             dst.size());
 
     ASSERT_FALSE(ZL_isError(result));
     EXPECT_EQ(ZL_validResult(result), values.size());
     EXPECT_EQ(dst, values);
+}
+
+TEST(DecodeExecutorTest, DecodesACopyOfTheChunksAtOtherAddresses)
+{
+    // The plan holds offsets, not addresses. This fails if launchDecode reads a
+    // stored stream from the chunks that were planned instead of the chunks
+    // it receives.
+    std::string values(5000, '\0');
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = static_cast<char>(i * 31);
+    }
+    const StagedHostFrame frame{ makeStoredSerialFrame(values) };
+    RecordingDevice device;
+    const PlannedDecode decode =
+            valueOf(planDecodeExecution(device, frame.views()));
+
+    std::vector<std::byte> copy(frame.frame().begin(), frame.frame().end());
+    const auto* const valuesBegin =
+            reinterpret_cast<const std::byte*>(values.data());
+    const auto stored = std::search(
+            copy.begin(), copy.end(), valuesBegin, valuesBegin + values.size());
+    ASSERT_NE(stored, copy.end());
+    std::string changed(values.rbegin(), values.rend());
+    std::memcpy(&*stored, changed.data(), changed.size());
+    std::vector<const void*> copyChunks_d;
+    for (const void* chunk_d : frame.chunks_d()) {
+        copyChunks_d.push_back(
+                copy.data()
+                + (static_cast<const std::byte*>(chunk_d)
+                   - frame.frame().data()));
+    }
+    std::string dst(values.size(), '\0');
+
+    ZL_Report const result = launchDecodeInto(
+            device.defaultStream(),
+            decode,
+            copyChunks_d,
+            dst.data(),
+            dst.size());
+
+    ASSERT_FALSE(ZL_isError(result));
+    EXPECT_EQ(dst, changed);
+}
+
+TEST(DecodeExecutorTest, RejectsTheWrongNumberOfChunkAddresses)
+{
+    // This fails if launchDecode binds a chunk that has no address.
+    const std::string values(5000, 'x');
+    const StagedHostFrame frame{ makeStoredSerialFrame(values) };
+    RecordingDevice device;
+    const PlannedDecode decode =
+            valueOf(planDecodeExecution(device, frame.views()));
+    std::string dst(values.size(), '\0');
+
+    ZL_Report const result = launchDecodeInto(
+            device.defaultStream(), decode, {}, dst.data(), dst.size());
+
+    EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
+    EXPECT_TRUE(device.events.empty());
 }
 
 TEST(DecodeExecutorTest, RejectsADestinationThatIsTooSmall)
@@ -593,10 +672,10 @@ TEST(DecodeExecutorTest, RejectsADestinationThatIsTooSmall)
             valueOf(planDecodeExecution(device, frame.views()));
     std::string dst(values.size() - 1, '\0');
 
-    ZL_Report const result = enqueueDecode(
+    ZL_Report const result = launchDecodeInto(
             device.defaultStream(),
             decode,
-            frame.views(),
+            frame.chunks_d(),
             dst.data(),
             dst.size());
 
@@ -617,10 +696,10 @@ TEST(DecodeExecutorTest, RejectsAMisalignedDestination)
     std::vector<std::byte> dst(values.size() * sizeof(float) + 1);
     device.events.clear();
 
-    ZL_Report const result = enqueueDecode(
+    ZL_Report const result = launchDecodeInto(
             device.defaultStream(),
             decode,
-            frame.views(),
+            frame.chunks_d(),
             dst.data() + 1,
             dst.size() - 1);
 

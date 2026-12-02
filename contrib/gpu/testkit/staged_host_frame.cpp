@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "contrib/gpu/testkit/host_frame.h"
 #include "contrib/gpu/testkit/host_memory_device.h"
 
 namespace openzl::gpu::testkit {
@@ -13,22 +14,23 @@ namespace openzl::gpu::testkit {
 StagedHostFrame::StagedHostFrame(std::string frame)
         : frame_(std::move(frame)), device_(makeHostMemoryDevice())
 {
-    const poly::span<const std::byte> frame_d{
-        reinterpret_cast<const std::byte*>(frame_.data()), frame_.size()
-    };
-    if (ZL_isError(collectGPUChunks(
-                device_->defaultStream(), frame_d, chunks_, frameHeaders_))) {
-        throw std::runtime_error("cannot collect chunks");
+    const poly::span<const std::byte> frame_h = StagedHostFrame::frame();
+    if (ZL_isError(
+                appendHostFrame(device_->defaultStream(), frame_h, parsed_))) {
+        throw std::runtime_error("cannot parse the frame");
     }
-    Result<std::vector<PreparedGPUChunk>> prepared = prepareChunksForPlanning(
-            device_->defaultStream(), frameHeaders_, chunks_);
+    DCtxPool pool;
+    Result<std::vector<PreparedGPUChunk>> prepared =
+            prepareChunksForPlanning(parsed_, pool);
     if (prepared.isError()) {
         throw std::runtime_error("cannot prepare chunks for planning");
     }
     prepared_ = std::move(prepared).value();
     views_.reserve(prepared_.size());
+    chunks_d_.reserve(prepared_.size());
     for (PreparedGPUChunk& chunk : prepared_) {
         views_.push_back(viewOf(chunk));
+        chunks_d_.push_back(frame_h.data() + chunk.chunk.chunkOffset);
     }
 }
 

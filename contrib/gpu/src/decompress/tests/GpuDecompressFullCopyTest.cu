@@ -14,6 +14,7 @@
 #include "contrib/gpu/src/common/cuda_raii.cuh"
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
 #include "contrib/gpu/src/device/cuda_device.hpp"
+#include "contrib/gpu/testkit/host_frame.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
 #include "openzl/cpp/poly/Span.hpp"
 #include "openzl/openzl.hpp"
@@ -54,9 +55,9 @@ poly::span<const std::byte> bytes(const std::string& frame)
 
 TEST(GPUDecompressFullCopyTest, MatchesDirectHostEnumeration)
 {
-    // This test verifies the temporary provider copies a complete device frame
-    // to host before parsing it; it fails if D2H staging changes chunk count,
-    // sizes, frame associations, or device-relative pointers.
+    // This test verifies that parseFrames copies a complete device frame to
+    // host before parsing it; it fails if D2H staging changes chunk count,
+    // sizes, frame associations, or chunk offsets, or drops the device copy.
     const std::string frame = makeTwoChunkFrame();
     gpu::DevicePtr<std::byte> deviceFrame_d =
             gpu::deviceAlloc<std::byte>(frame.size());
@@ -66,39 +67,43 @@ TEST(GPUDecompressFullCopyTest, MatchesDirectHostEnumeration)
             frame.size(),
             cudaMemcpyHostToDevice));
 
-    std::vector<gpu::GPUChunk> expected;
-    std::vector<gpu::GPUFrameHeaderForChunks> expectedFrameHeaders;
-    ZL_Report const expectedResult = gpu::collectGPUChunksFromFrame(
-            deviceFrame_d.get(), bytes(frame), expected, expectedFrameHeaders);
-    ASSERT_FALSE(ZL_isError(expectedResult));
-
-    std::vector<gpu::GPUChunk> actual;
-    std::vector<gpu::GPUFrameHeaderForChunks> actualFrameHeaders;
     const std::unique_ptr<gpu::Device> device = gpu::makeCurrentCudaDevice();
     ASSERT_NE(device, nullptr);
-    ZL_Report const actualResult = gpu::collectGPUChunks(
-            device->defaultStream(),
-            { deviceFrame_d.get(), frame.size() },
-            actual,
-            actualFrameHeaders);
-    ASSERT_FALSE(ZL_isError(actualResult));
-    EXPECT_EQ(ZL_validResult(actualResult), ZL_validResult(expectedResult));
-    ASSERT_EQ(actualFrameHeaders.size(), expectedFrameHeaders.size());
-    ASSERT_EQ(actualFrameHeaders.size(), 1);
-    EXPECT_EQ(
-            actualFrameHeaders[0].frameHeader_d,
-            expectedFrameHeaders[0].frameHeader_d);
-    EXPECT_EQ(
-            actualFrameHeaders[0].frameHeaderSize,
-            expectedFrameHeaders[0].frameHeaderSize);
-    ASSERT_EQ(actual.size(), expected.size());
+    gpu::ParsedFrames expected;
+    ASSERT_FALSE(ZL_isError(
+            gpu::testkit::appendHostFrame(
+                    device->defaultStream(), bytes(frame), expected)));
 
-    for (size_t i = 0; i < actual.size(); ++i) {
-        EXPECT_EQ(actual[i].frameHeaderIdx, expected[i].frameHeaderIdx);
-        EXPECT_EQ(actual[i].chunk_d, expected[i].chunk_d);
-        EXPECT_EQ(actual[i].chunkSize, expected[i].chunkSize);
-        EXPECT_EQ(actual[i].chunkHeaderSize, expected[i].chunkHeaderSize);
+    gpu::ParsedFrames actual;
+    const ZL_GPU_Frame source{
+        .src_d   = deviceFrame_d.get(),
+        .src_h   = nullptr,
+        .srcSize = frame.size(),
+    };
+    ASSERT_FALSE(ZL_isError(
+            gpu::parseFrames(device->defaultStream(), { &source, 1 }, actual)));
+    ASSERT_EQ(actual.frames.size(), 1);
+    ASSERT_EQ(expected.frames.size(), 1);
+    EXPECT_EQ(actual.frames[0].src_d, deviceFrame_d.get());
+    EXPECT_EQ(
+            actual.frames[0].frameHeaderSize,
+            expected.frames[0].frameHeaderSize);
+    EXPECT_EQ(actual.frames[0].frameSize, expected.frames[0].frameSize);
+    ASSERT_EQ(actual.chunks.size(), expected.chunks.size());
+    for (size_t i = 0; i < actual.chunks.size(); ++i) {
+        EXPECT_EQ(actual.chunks[i].frameIdx, expected.chunks[i].frameIdx);
+        EXPECT_EQ(actual.chunks[i].chunkOffset, expected.chunks[i].chunkOffset);
+        EXPECT_EQ(actual.chunks[i].chunkSize, expected.chunks[i].chunkSize);
+        EXPECT_EQ(
+                actual.chunks[i].chunkHeaderSize,
+                expected.chunks[i].chunkHeaderSize);
     }
+    ASSERT_EQ(actual.frames[0].ranges_h.size(), 1);
+    const poly::span<const std::byte> copy_h =
+            actual.frames[0].ranges_h[0].bytes_h;
+    EXPECT_EQ(
+            std::vector<std::byte>(copy_h.begin(), copy_h.end()),
+            std::vector<std::byte>(bytes(frame).begin(), bytes(frame).end()));
 }
 
 } // namespace

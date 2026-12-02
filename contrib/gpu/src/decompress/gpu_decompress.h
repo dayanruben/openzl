@@ -6,42 +6,116 @@
 
 #include "openzl/zl_errors.h" // ZL_Report
 
-// Device stream handle. Structurally identical to cudaStream_t; opaque here so
-// this header stays CUDA-free.
-typedef struct CUstream_st* ZL_GPU_Stream;
-
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /**
- * Decompress a single OpenZL frame that already resides in GPU memory.
+ * A device that GPU decompression runs on. Each runtime backend has its own
+ * creator, such as `ZL_GPU_Device_createCuda`.
  *
- * GPU analogue of core `ZL_decompress`: decodes exactly ONE frame -- which may
- * itself contain multiple chunks -- from @p src_d into @p dst_d. Both buffers
- * are device pointers; the decode is enqueued on @p stream and may run
- * asynchronously with respect to the host.
+ * A device is thread-safe: several contexts can reference one device and
+ * decompress at the same time on different threads. Do not call one context
+ * from two threads at the same time.
+ */
+typedef struct ZL_GPU_Device_s ZL_GPU_Device;
+
+/**
+ * @brief Frees a device.
  *
- * It decodes only a frame with one serial output. Any other frame returns
+ * Does nothing if @p device is NULL.
+ */
+void ZL_GPU_Device_free(ZL_GPU_Device* device);
+
+/** A GPU decompression context. */
+typedef struct ZL_GPU_DCtx_s ZL_GPU_DCtx;
+
+/**
+ * @brief Creates a new GPU decompression context without a device.
+ *
+ * @return Pointer to new context, or NULL on error
+ */
+ZL_GPU_DCtx* ZL_GPU_DCtx_create(void);
+
+/**
+ * @brief Frees a GPU decompression context.
+ *
+ * Does nothing if @p dctx is NULL.
+ */
+void ZL_GPU_DCtx_free(ZL_GPU_DCtx* dctx);
+
+/**
+ * @brief Attach the device that decompresses for the context.
+ *
+ * The device is referenced (not owned) by the DCtx. The caller must ensure the
+ * device outlives the DCtx.
+ */
+void ZL_GPU_DCtx_refDevice(ZL_GPU_DCtx* dctx, ZL_GPU_Device* device);
+
+/**
+ * One compressed frame, in device memory, in host memory, or in both.
+ *
+ * At least one copy must be non-NULL, and two copies must hold the same bytes.
+ * The decoder plans from the host copy when there is one, so it reads nothing
+ * back from the device. It decodes from the device copy. Without one, it
+ * copies the host copy to device memory that it allocates in the order of the
+ * stream.
+ *
+ * Without a host copy, the decoder copies the whole frame to the host to plan
+ * it, and waits once for all such frames of a call. This is temporary: a
+ * later version plans such a frame from a jump table at the end of the frame,
+ * and requires the table.
+ */
+typedef struct {
+    /// Device copy of the frame, or NULL.
+    const void* src_d;
+    /// Host copy of the frame, pageable or pinned, or NULL.
+    const void* src_h;
+    /// Size of the frame, in bytes.
+    size_t srcSize;
+} ZL_GPU_Frame;
+
+/**
+ * Decompresses @p numFrames OpenZL frames on the device that @p dctx
+ * references. This is the GPU analogue of core `ZL_DCtx_decompress`. Frame i
+ * decodes into @p dsts_d[i], which holds @p dstCapacities[i] bytes. The arrays
+ * are in host memory, and the output buffers are in device memory. The decode
+ * is enqueued on @p stream and may still run when this function returns.
+ *
+ * Every copy of every frame must stay valid and unchanged until the work on
+ * @p stream completes, also after an error. A frame whose header or chunk list
+ * is not valid fails before an upload starts.
+ *
+ * The frames decode with one plan, so they share the host work and the
+ * kernel launches of one decode. The frames without a device copy go to one
+ * device allocation, and frames that are back to back in host memory share one
+ * copy.
+ *
+ * It decodes only frames with one serial output. Any other frame returns
  * `temporaryLibraryLimitation`.
  *
  * @note Only frame format version 21 and newer is supported.
  *
- * @param dst_d Device buffer that receives the decompressed output.
- * @param dstCapacity Capacity of @p dst_d in bytes; at least the frame's
- * decompressed size.
- * @param src_d Device buffer holding the compressed frame.
- * @param srcSize Size of the compressed frame, in bytes.
- * @param stream CUDA stream the decode is enqueued on (opaque `ZL_GPU_Stream`
- * so this header stays CUDA-free).
- * @returns A `ZL_Report`: the decompressed size on success, or an error.
+ * @param dstSizes Receives the decompressed size of each frame on success, or
+ * NULL.
+ * @param stream Native stream of the device's runtime, such as a
+ * `cudaStream_t`, or NULL for the runtime's default stream.
+ * @returns The decompressed size of every frame together, or the first error.
+ * It returns `parameter_invalid` if the context has no device, if
+ * @p numFrames is 0, if @p dsts_d, @p dstCapacities, or @p frames is NULL, or
+ * if a frame has no copy. The frames without a device copy need the sum of
+ * their @c srcSize in device memory, in one allocation in the order of
+ * @p stream. If the runtime cannot allocate it, the result is `allocation`, or
+ * `temporaryLibraryLimitation` if the runtime cannot allocate at all.
  */
-ZL_Report ZL_GPU_decompress(
-        void* dst_d,
-        size_t dstCapacity,
-        const void* src_d,
-        size_t srcSize,
-        ZL_GPU_Stream stream);
+ZL_Report ZL_GPU_DCtx_decompress(
+        ZL_GPU_DCtx* dctx,
+        void* const* dsts_d,
+        const size_t* dstCapacities,
+        size_t* dstSizes,
+        const ZL_GPU_Frame* frames,
+        size_t numFrames,
+        void* stream);
 
 #ifdef __cplusplus
 }
