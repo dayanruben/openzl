@@ -4,11 +4,12 @@ import {useCallback, useState} from 'react';
 import {Box, Heading, Text, VStack} from '@chakra-ui/react';
 import {LuChartLine, LuChartSpline, LuMicroscope} from 'react-icons/lu';
 import {isRunInProgress, type BenchmarkJob, type Candidate, type JobResult, type RunState} from '../benchmarkTypes.ts';
-import {toggleCodec} from '../charts.ts';
+import {DEFAULT_CHART_SCALE, toggleCodec, type ChartScale} from '../charts.ts';
 import type {CompressorName} from '../compressors.ts';
 import {formatBytes, measurementKey, resultsOf} from '../measurements.ts';
 import MeasurementsTable from './MeasurementsTable.tsx';
 import RatioSpeedCharts from './RatioSpeedCharts.tsx';
+import ResultsSettings from './ResultsSettings.tsx';
 
 const HOW_IT_WORKS_STEPS = ['Choose your data.', 'Pick compressors to compare.', 'Run the benchmark.'];
 
@@ -66,16 +67,15 @@ function FailureList({runState}: ResultsPanelProps) {
 }
 
 export default function ResultsPanel({runState, showWasmNotice = true}: ResultsPanelProps) {
+  const [scale, setScale] = useState<ChartScale>(DEFAULT_CHART_SCALE);
   const results = resultsOf(runState);
   const hasResults = results.length > 0;
   const isRunning = isRunInProgress(runState);
   // The `measurementKey` of the table row or chart point under the pointer,
-  // picked out on both charts. While a run goes, rows arrive and re-sort under
-  // a pointer that has not moved, so no enter or leave fires, and the charts
-  // animate each new point in; a highlight would stay on a row that is no
-  // longer there. So none is taken until the run ends, and one only holds for
-  // the results it was made on, which keeps a key from the last run off the
-  // same job in this one.
+  // picked out on both charts and in the table. During a run, new rows can
+  // re-sort under a stationary pointer without firing enter or leave, and the
+  // charts animate new points in. Only highlight after the run, and only for
+  // the results the pointer was over.
   const [hovered, setHovered] = useState<{key: string; results: readonly JobResult[]} | null>(null);
   const highlighted = !isRunning && hovered?.results === results ? hovered.key : null;
   // The codecs switched off in the legend, for the charts and the table alike.
@@ -121,9 +121,10 @@ export default function ResultsPanel({runState, showWasmNotice = true}: ResultsP
             Results
           </Heading>
           {results.length > 0 && (
-            <Box display="flex" gap="8px">
+            <Box display="flex" alignItems="center" flexWrap="wrap" justifyContent="flex-end" gap="8px">
               <Pill bg="pg.chip" color="pg.secondary">{`${formatBytes(results[0].srcSize)} input`}</Pill>
               <Pill bg="pg.accentBg" color="pg.tagSpeedFg">{`${String(results.length)} measured`}</Pill>
+              <ResultsSettings scale={scale} onScaleChange={setScale} />
             </Box>
           )}
         </Box>
@@ -143,9 +144,10 @@ export default function ResultsPanel({runState, showWasmNotice = true}: ResultsP
             onHighlight={onHighlight}
             hidden={hidden}
             onToggle={onToggle}
+            scale={scale}
           />
         )}
-        <MeasurementsTable runState={runState} hidden={hidden} onHighlight={onHighlight} />
+        <MeasurementsTable runState={runState} highlighted={highlighted} hidden={hidden} onHighlight={onHighlight} />
         <FailureList runState={runState} />
 
         {/* Only true of the browser build: the desktop app measures with native zli. */}
