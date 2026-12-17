@@ -111,11 +111,27 @@ ZL_Report Stream::initializeDecodeStatuses(
         ZL_ERR_IF_NE(frameStatuses_h.size(), numFrames, parameter_invalid);
     }
     ZL_ERR_IF(
-            !hasValidFailureOutputs(failure),
+            !hasValidStatusOutputs(failure),
             parameter_invalid,
             "Invalid failure outputs for status initialization");
     return device().doInitializeDecodeStatuses(
             failure, frameStatuses_h, planningFailure, native_, numFrames);
+}
+
+ZL_Report Stream::finishDecodeStatuses(
+        const FailureOutputs& failure,
+        size_t numFrames) const
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    if (numFrames == 0 || failure.reports_d == nullptr) {
+        return ZL_returnSuccess();
+    }
+    ZL_ERR_IF_GT(numFrames, UINT32_MAX, parameter_invalid);
+    ZL_ERR_IF(
+            !hasValidStatusOutputs(failure),
+            parameter_invalid,
+            "Invalid failure outputs for status completion");
+    return device().doFinishDecodeStatuses(failure, native_, numFrames);
 }
 
 ZL_Report Stream::fork(size_t count, std::vector<Stream>& branches) const
@@ -141,8 +157,9 @@ ZL_Report Stream::join(poly::span<const Stream> branches) const noexcept
     return device().doJoin(native_, branches);
 }
 
-Device::Device(DecodeKernelTable decodeKernels) noexcept
-        : decodeKernels_{ std::move(decodeKernels) }
+Device::Device(DeviceKernelTable kernels) noexcept
+        : decodeKernels_{ std::move(kernels.decode) },
+          utilityKernels_{ std::move(kernels.utility) }
 {
 }
 
@@ -161,6 +178,13 @@ ZL_Report Device::chooseDecodeShards(
         std::vector<DecodeShard>& shards) const
 {
     return openzl::gpu::chooseDecodeShards(decodeKernels_, runs, shards);
+}
+
+const DecodeKernel* Device::utilityKernel(UtilityKernel kind) const
+{
+    const std::optional<DecodeKernel>& kernel =
+            utilityKernels_.at(static_cast<size_t>(kind));
+    return kernel.has_value() ? &*kernel : nullptr;
 }
 
 ZL_Report Device::doCheckStream(void*)

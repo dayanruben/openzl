@@ -19,7 +19,8 @@ namespace {
 /**
  * Builds the @c DecodeInfo of a plan: one @c CodecRunInfo for each planned
  * codec run, with the shape and storage size of each of its streams, its codec
- * header, and its frame's format version and index in the original call.
+ * header, its frame's format version and index in the original call, and its
+ * rank in core's decode order.
  *
  * It reads no device memory and needs no addresses. So planning can choose a
  * kernel for every run before anything is allocated (binding, part 1). It also
@@ -53,6 +54,7 @@ Result<DecodeInfo> buildInfo(
     // format version to read a codec header, as zstd does.
     std::vector<uint32_t> formatVersions;
     formatVersions.reserve(chunks.size());
+    const std::vector<size_t> positions = chunkPositionsInFrames(chunks);
     for (const PreparedGpuChunkView& chunk : chunks) {
         const DFH_Struct* const header = DCtx_getFrameHeader(chunk.dctx);
         if (header == nullptr) {
@@ -99,6 +101,9 @@ Result<DecodeInfo> buildInfo(
                                         .subspan(
                                                 firstOutput, run.outputs.count),
                         .frameIndex = static_cast<uint32_t>(chunk.frameIndex),
+                        .reportRank = reportRankOf(
+                                positions.at(run.chunkNode.chunkIndex),
+                                codecRunStage(run.chunkNode.nodeIndex)),
                 });
     }
     return info;
@@ -163,13 +168,17 @@ class Binder {
            const ExecutionRequirements& requirements,
            const ArenaAddresses& arenas,
            poly::span<const void* const> chunks_d,
-           poly::span<const PlannedShard> shards)
+           poly::span<const PlannedShard> shards,
+           poly::span<const PlannedCheck> checks,
+           poly::span<const CodecRunInfo> checkRuns)
             : plan_(plan),
               info_(info),
               requirements_(requirements),
               arenas_(arenas),
               chunks_d_(chunks_d),
-              shards_(shards)
+              shards_(shards),
+              checks_(checks),
+              checkRuns_(checkRuns)
     {
     }
 
@@ -248,7 +257,7 @@ class Binder {
         }
         // The spans below point into these arrays, so they must not grow
         // after this reservation. Each run is in at most one shard.
-        bound_.inputs.reserve(info_.inputs.size());
+        bound_.inputs.reserve(info_.inputs.size() + 2 * checks_.size());
         bound_.outputs.reserve(info_.outputs.size());
         bound_.codecRuns.reserve(numRuns);
         bound_.shardRuns.reserve(shards_.size());
@@ -267,6 +276,10 @@ class Binder {
     /// @c BoundDecode::codecRuns.
     void bindCodecRun(PlannedCodecRunIndex r)
     {
+        if (r >= plan_.codecRuns.size()) {
+            bindCheck(r - plan_.codecRuns.size());
+            return;
+        }
         const PlannedCodecRun& run = plan_.codecRuns.at(r);
         const size_t firstInput    = bound_.inputs.size();
         for (const PlannedStreamIndex s : plan_.inputsOf(run)) {
@@ -284,6 +297,37 @@ class Binder {
                         .inputs = inputs.subspan(firstInput, run.inputs.count),
                         .outputs =
                                 outputs.subspan(firstOutput, run.outputs.count),
+                });
+    }
+
+    /**
+     * Appends check @p k: input 0 is the bytes that it checks, and input 1
+     * the checksum that its chunk stores.
+     */
+    void bindCheck(size_t k)
+    {
+        ZL_ASSERT_LT(k, checks_.size());
+        ZL_ASSERT_EQ(checks_.size(), checkRuns_.size());
+        const PlannedCheck& check = checks_[k];
+        ZL_ASSERT_LT(check.chunk, chunks_d_.size());
+        const auto* const chunk_d =
+                static_cast<const std::byte*>(chunks_d_[check.chunk]);
+        const size_t firstInput = bound_.inputs.size();
+        // A final output that the frame stores, or that views another stream,
+        // has its bytes here before its terminal copy.
+        bound_.inputs.push_back(
+                { .data_d = check.output.has_value()
+                          ? streamData_d_.at(*check.output)
+                          : chunk_d });
+        bound_.inputs.push_back({ .data_d = chunk_d + check.expectedOffset });
+        bound_.codecRuns.push_back(
+                {
+                        .info = checkRuns_[k],
+                        .inputs =
+                                poly::span<const BoundInputStream>{
+                                        bound_.inputs }
+                                        .subspan(firstInput, 2),
+                        .outputs = {},
                 });
     }
 
@@ -324,6 +368,8 @@ class Binder {
     const ArenaAddresses& arenas_;
     poly::span<const void* const> chunks_d_;
     poly::span<const PlannedShard> shards_;
+    poly::span<const PlannedCheck> checks_;
+    poly::span<const CodecRunInfo> checkRuns_;
 
     /// The device address of each stream, indexed by stream.
     std::vector<std::byte*> streamData_d_;
@@ -331,6 +377,18 @@ class Binder {
 };
 
 } // namespace
+
+std::vector<size_t> chunkPositionsInFrames(
+        poly::span<const PreparedGpuChunkView> chunks)
+{
+    std::vector<size_t> positions(chunks.size(), 0);
+    for (size_t c = 1; c < chunks.size(); ++c) {
+        if (chunks[c - 1].frameIndex == chunks[c].frameIndex) {
+            positions[c] = positions[c - 1] + 1;
+        }
+    }
+    return positions;
+}
 
 // The builders grow vectors, which can throw std::bad_alloc. Each entry point
 // turns that into the allocation error, so no exception leaves binding.
@@ -365,11 +423,14 @@ Result<BoundDecode> bindDecode(
         const ExecutionRequirements& requirements,
         const ArenaAddresses& arenas,
         poly::span<const void* const> chunks_d,
-        poly::span<const PlannedShard> shards)
+        poly::span<const PlannedShard> shards,
+        poly::span<const PlannedCheck> checks,
+        poly::span<const CodecRunInfo> checkRuns)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     try {
-        return Binder{ plan, info, requirements, arenas, chunks_d, shards }
+        return Binder{ plan,     info,   requirements, arenas,
+                       chunks_d, shards, checks,       checkRuns }
                 .bind();
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation);

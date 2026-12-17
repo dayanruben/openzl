@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <vector>
 
 #include "contrib/gpu/src/allocation/arena_addresses.hpp"
@@ -41,6 +42,13 @@ struct DecodeInfo {
 };
 
 /**
+ * The position of each chunk of @p chunks in its frame. The chunks of a frame
+ * are adjacent and in frame order, as @c planDecode takes them.
+ */
+std::vector<size_t> chunkPositionsInFrames(
+        poly::span<const PreparedGpuChunkView> chunks);
+
+/**
  * Describes every codec run of @p plan for its kernel.
  *
  * @param chunks The chunks that @c planDecode received. Their decode contexts
@@ -65,6 +73,10 @@ struct PlannedShard {
     std::vector<PlannedCodecRunIndex> codecRuns;
     /// Summary produced by @c DecodeKernel::measure.
     ShardMeasure measure;
+    /// Whether the batch of this shard launches before the batches of the
+    /// other shards of its wave, whatever decode contributes them. All shards
+    /// of one kernel in one wave agree.
+    bool launchFirst = false;
 };
 
 /**
@@ -82,6 +94,21 @@ Result<std::vector<PlannedShard>> planDecodeShards(
         const Device& device,
         const WorkSchedule& schedule,
         const DecodeInfo& info);
+
+/**
+ * One checksum check that the engine runs as a run of a utility kernel (see
+ * @c ChecksumDescriptor): it reads bytes of a chunk or a final output and the
+ * checksum that the chunk stores, and writes nothing.
+ */
+struct PlannedCheck {
+    /// The chunk, in plan order, that stores the checksum.
+    size_t chunk = 0;
+    /// The final output that a content check reads; none for a compressed
+    /// check, which reads the chunk from its start.
+    std::optional<PlannedStreamIndex> output;
+    /// Offset of the stored checksum from the start of the chunk.
+    size_t expectedOffset = 0;
+};
 
 /**
  * Device addresses resolved for every shard of a planned decode.
@@ -131,7 +158,11 @@ struct BoundDecode {
  * @param arenas Layout of @p requirements paired with base addresses.
  * @param chunks_d Device address of each chunk in plan order. Chunks may live
  * at different addresses than during planning as long as their bytes match.
- * @param shards Shards from @c planDecodeShards.
+ * @param shards Shards from @c planDecodeShards, and the shards of the checks.
+ * A shard names check k as run @c plan.codecRuns.size() + k.
+ * @param checks The checks of the plan, and @p checkRuns the info of each.
+ * The result copies each info, but the copies point to the input infos of
+ * @p checkRuns, which must outlive the result, as @p info must.
  * Trusts its inputs (validated earlier during planning and layout).
  * @returns The bound decode, or @c allocation on host OOM.
  */
@@ -141,6 +172,8 @@ Result<BoundDecode> bindDecode(
         const ExecutionRequirements& requirements,
         const ArenaAddresses& arenas,
         poly::span<const void* const> chunks_d,
-        poly::span<const PlannedShard> shards);
+        poly::span<const PlannedShard> shards,
+        poly::span<const PlannedCheck> checks    = {},
+        poly::span<const CodecRunInfo> checkRuns = {});
 
 } // namespace openzl::gpu

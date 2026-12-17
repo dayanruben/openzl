@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -81,8 +82,11 @@ uint64_t* failureWord()
 /// uses host memory as device memory.
 FailureOutputs failureOutputs()
 {
-    static uint32_t frameStatuses[64] = {};
-    return { .word_d = failureWord(), .frameStatuses_d = frameStatuses };
+    static uint32_t frameStatuses[64]          = {};
+    alignas(8) static uint64_t reports[64 + 2] = {};
+    return { .word_d          = failureWord(),
+             .frameStatuses_d = frameStatuses,
+             .reports_d       = reports };
 }
 
 /// The native streams that the recording device gives its branches.
@@ -264,6 +268,40 @@ ZL_Report launchSmall(
             "small", choices, descriptors_h, scratch_d, scratchBytes, stream);
 }
 
+ZL_Report launchChecksum(
+        const BatchChoices& choices,
+        poly::span<const std::byte> descriptors_h,
+        void* scratch_d,
+        size_t scratchBytes,
+        FailureOutputs,
+        void* stream)
+{
+    return record(
+            "checksum",
+            choices,
+            descriptors_h,
+            scratch_d,
+            scratchBytes,
+            stream);
+}
+
+ZL_Report launchContentChecksum(
+        const BatchChoices& choices,
+        poly::span<const std::byte> descriptors_h,
+        void* scratch_d,
+        size_t scratchBytes,
+        FailureOutputs,
+        void* stream)
+{
+    return record(
+            "content_checksum",
+            choices,
+            descriptors_h,
+            scratch_d,
+            scratchBytes,
+            stream);
+}
+
 constexpr DecodeKernel kRecorded{
     .name     = "recorded",
     .accepts  = acceptsRecorded,
@@ -271,6 +309,24 @@ constexpr DecodeKernel kRecorded{
     .choose   = chooseRecorded,
     .describe = describeRecorded,
     .launch   = launchRecorded,
+};
+/// A compressed-checksum kernel that records its checks, each with codec 0.
+constexpr DecodeKernel kChecksum{
+    .name     = "checksum",
+    .accepts  = acceptsRecorded,
+    .measure  = measureRecorded,
+    .choose   = chooseRecorded,
+    .describe = describeRecorded,
+    .launch   = launchChecksum,
+};
+/// A content-checksum kernel that records its checks, each with codec 0.
+constexpr DecodeKernel kContentChecksum{
+    .name     = "content_checksum",
+    .accepts  = acceptsRecorded,
+    .measure  = measureRecorded,
+    .choose   = chooseRecorded,
+    .describe = describeRecorded,
+    .launch   = launchContentChecksum,
 };
 constexpr DecodeKernel kSmall{
     .name     = "small",
@@ -317,13 +373,22 @@ DecodeKernelTable variantTable()
 class RecordingDevice final : public Device {
    public:
     explicit RecordingDevice(DecodeKernelTable table = tableOf(kRecorded))
-            : Device(std::move(table)), events(recordedEvents())
+            : Device(kernelTable(std::move(table))), events(recordedEvents())
     {
         events.clear();
         recordingAnswers() = {};
     }
 
     std::vector<std::string>& events;
+
+    /// @p decode, with @c kChecksum and @c kContentChecksum for checksums.
+    static DeviceKernelTable kernelTable(DecodeKernelTable decode)
+    {
+        DeviceKernelTable kernels{ .decode = std::move(decode) };
+        kernels[UtilityKernel::compressedChecksum] = kChecksum;
+        kernels[UtilityKernel::contentChecksum]    = kContentChecksum;
+        return kernels;
+    }
 
    protected:
     ZL_Report doFork(void*, size_t count, std::vector<void*>& branches) override
@@ -392,6 +457,13 @@ class RecordingDevice final : public Device {
             size_t) override
     {
         events.emplace_back("initializeDecodeStatuses");
+        return ZL_returnSuccess();
+    }
+
+    ZL_Report doFinishDecodeStatuses(const FailureOutputs&, void*, size_t)
+            override
+    {
+        events.emplace_back("finishDecodeStatuses");
         return ZL_returnSuccess();
     }
 };
@@ -591,6 +663,62 @@ TEST(DecodeExecutorTest, MeasuresEveryShardWhilePlanning)
     EXPECT_EQ(device.events, expected);
 }
 
+TEST(DecodeExecutorTest, RanksEachRunInCoresDecodeOrder)
+{
+    // Core decodes the chunks of a frame in order: in each chunk, it checks
+    // the compressed checksum, runs the constant node, the conversion of the
+    // exponents to fixed-size elements, and the float_deconstruct node, and
+    // then checks the content checksum. The rank
+    // of a report must follow that order, so that a frame keeps the report
+    // that core makes first. This fails if a run carries the rank of another
+    // node or chunk, or if a chunk's runs rank outside its checksum stages.
+    std::vector<float> values;
+    const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
+    RecordingDevice device;
+
+    const std::vector<ChunkChecksums> checksums(
+            frame.views().size(),
+            { .compressed   = true,
+              .content      = true,
+              .chunkSize    = 16,
+              .afterContent = 4 });
+    const PlannedDecode decode =
+            valueOf(planDecodeExecution(device, frame.views(), checksums));
+    ASSERT_EQ(decode.checks.size(), decode.checkRuns.size());
+
+    std::vector<std::pair<uint64_t, std::string>> runs;
+    for (const CodecRunInfo& run : decode.info.codecRuns) {
+        const ZL_IDType trid = run.transform.trid;
+        runs.emplace_back(
+                run.reportRank,
+                trid == ZL_StandardTransformID_constant_serial ? "constant"
+                        : trid == ZL_StandardTransformID_float_deconstruct
+                        ? "float"
+                        : "convert");
+    }
+    for (size_t i = 0; i < decode.checkRuns.size(); ++i) {
+        runs.emplace_back(
+                decode.checkRuns[i].reportRank,
+                decode.checks[i].output.has_value() ? "content" : "compressed");
+    }
+    std::sort(runs.begin(), runs.end());
+    for (size_t i = 1; i < runs.size(); ++i) {
+        EXPECT_LT(runs[i - 1].first, runs[i].first)
+                << "duplicate or out-of-order rank between "
+                << runs[i - 1].second << " and " << runs[i].second;
+    }
+    std::vector<std::string> order;
+    order.reserve(runs.size());
+    for (const auto& [rank, name] : runs) {
+        order.push_back(name);
+    }
+    const std::vector<std::string> expected{
+        "compressed", "constant", "convert", "float", "content",
+        "compressed", "constant", "convert", "float", "content",
+    };
+    EXPECT_EQ(order, expected);
+}
+
 TEST(DecodeExecutorTest, LaunchesEachBatchInWaveOrder)
 {
     // One decode runs as batches with one shard each. This fails if the waves
@@ -669,6 +797,118 @@ TEST(DecodeExecutorTest, MergesTheShardsOfOneWaveAcrossDecodes)
         scratch.span().data() + 2560,
     };
     EXPECT_EQ(recordingAnswers().scratch_d, scratch_d);
+}
+
+TEST(DecodeExecutorTest, LaunchesTheCompressedChecksFirstInWaveZero)
+{
+    // Only the second decode checks its compressed checksums. Its checks still
+    // launch before the codec batch of wave 0, so the code that a corrupt frame
+    // reports first does not depend on the order of the decodes. This fails if
+    // the batches of a wave follow the order in which the first decode lists
+    // its kernels.
+    std::vector<float> values;
+    const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
+    RecordingDevice device;
+    const DecodeWithBuffers unchecked{
+        frame, valueOf(planDecodeExecution(device, frame.views()))
+    };
+    // The recording kernel reads no bytes, so any chunk with room for its
+    // checksum does.
+    const std::vector<ChunkChecksums> checksums(
+            frame.views().size(), { .compressed = true, .chunkSize = 4 });
+    const DecodeWithBuffers checked{
+        frame, valueOf(planDecodeExecution(device, frame.views(), checksums))
+    };
+    device.events.clear();
+
+    ZL_Report const result =
+            mergeAndLaunch(device.defaultStream(), { &unchecked, &checked });
+
+    ASSERT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    const std::vector<std::string> expected{
+        "fork 2",
+        "checksum" + tridsOf(0, static_cast<int>(frame.views().size()))
+                + " on branch 0",
+        "recorded" + tridsOf(ZL_StandardTransformID_constant_serial, 4)
+                + " on branch 1",
+        "join 2",
+        "recorded" + tridsOf(ZL_StandardTransformID_float_deconstruct, 4),
+        "copy 0",
+    };
+    EXPECT_EQ(device.events, expected);
+}
+
+TEST(DecodeExecutorTest,
+     KeepsContentChecksOutOfWaveZeroWhenMergingStoredContentOnlyDecodes)
+{
+    // A stored frame with only a content checksum has no wave-0 shard, while
+    // another decode can have compressed checks in wave 0 and content checks in
+    // wave 1. Protects wave-index alignment in PlannedDecode::waves and empty
+    // wave skipping in mergeDecodeShards: fails if the content-only decode's
+    // wave-1 shard collapses into wave 0, racing with compressed checks and
+    // splitting content checks into two batches, or if merging two content-only
+    // decodes leaves an empty wave.
+    Compressor compressor;
+    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    const std::string data(100, 'a');
+    const std::string frameBytes = testkit::makeFrameWithGraph(
+            compressor,
+            graphs::Store{}(),
+            Input::refSerial(data.data(), data.size()));
+    const StagedHostFrame frame{ frameBytes };
+    RecordingDevice device;
+    const std::vector<ChunkChecksums> contentOnly{
+        { .compressed   = false,
+          .content      = true,
+          .chunkSize    = 16,
+          .afterContent = 0 },
+    };
+    const std::vector<ChunkChecksums> both{
+        { .compressed   = true,
+          .content      = true,
+          .chunkSize    = 16,
+          .afterContent = 4 },
+    };
+    const DecodeWithBuffers d0{
+        frame, valueOf(planDecodeExecution(device, frame.views(), contentOnly))
+    };
+    const DecodeWithBuffers d1{
+        frame, valueOf(planDecodeExecution(device, frame.views(), both))
+    };
+
+    device.events.clear();
+    ASSERT_FALSE(
+            ZL_isError(mergeAndLaunch(device.defaultStream(), { &d0, &d1 })));
+    const std::vector<std::string> expectedMixed{
+        "checksum" + tridsOf(0, 1),
+        "content_checksum" + tridsOf(0, 2),
+        "copy 2",
+    };
+    EXPECT_EQ(device.events, expectedMixed);
+
+    device.events.clear();
+    ASSERT_FALSE(
+            ZL_isError(mergeAndLaunch(device.defaultStream(), { &d0, &d0 })));
+    const std::vector<std::string> expectedContentOnly{
+        "content_checksum" + tridsOf(0, 2),
+        "copy 2",
+    };
+    EXPECT_EQ(device.events, expectedContentOnly);
+
+    // Protects afterContent + 4 overflow handling in addCheckShards: fails if
+    // SIZE_MAX wraps past chunkSize and accepts the check.
+    const std::vector<ChunkChecksums> overflowAfterContent{
+        { .compressed   = false,
+          .content      = true,
+          .chunkSize    = 16,
+          .afterContent = std::numeric_limits<size_t>::max() },
+    };
+    EXPECT_EQ(
+            ZL_errorCode(planDecodeExecution(
+                                 device, frame.views(), overflowAfterContent)
+                                 .report()),
+            ZL_ErrorCode_srcSize_tooSmall);
 }
 
 TEST(DecodeExecutorTest, BindsTheDecodesOnTheExecutor)
@@ -837,9 +1077,10 @@ TEST(DecodeExecutorTest, RejectsAScratchBufferThatIsTooSmall)
 
 TEST(DecodeExecutorTest, RejectsBadFailureOutputs)
 {
-    // Kernels set the failure word with a 64-bit atomic and the frame status
-    // array with 32-bit atomics. This fails if launchDecodes launches anything
-    // with a null or unaligned word, or with a null or unaligned array.
+    // Kernels report with 64-bit atomics in the report state, and the end of
+    // the call writes the failure word and the frame status array. This fails
+    // if launchDecodes launches anything with a null or unaligned word, array,
+    // or report state.
     std::vector<float> values;
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device;
@@ -853,15 +1094,23 @@ TEST(DecodeExecutorTest, RejectsBadFailureOutputs)
     const DecodeLaunch launches[]     = { only.launch() };
     uint64_t words[2]                 = {};
     uint32_t entries[2]               = {};
+    uint64_t reports[8]               = {};
     const FailureOutputs badOutputs[] = {
-        { .word_d = nullptr, .frameStatuses_d = entries },
+        { .word_d = nullptr, .frameStatuses_d = entries, .reports_d = reports },
         { .word_d = reinterpret_cast<uint64_t*>(
                   reinterpret_cast<std::byte*>(words) + 4),
-          .frameStatuses_d = entries },
-        { .word_d = words, .frameStatuses_d = nullptr },
+          .frameStatuses_d = entries,
+          .reports_d       = reports },
+        { .word_d = words, .frameStatuses_d = nullptr, .reports_d = reports },
         { .word_d          = words,
           .frameStatuses_d = reinterpret_cast<uint32_t*>(
-                  reinterpret_cast<std::byte*>(entries) + 2) },
+                  reinterpret_cast<std::byte*>(entries) + 2),
+          .reports_d = reports },
+        { .word_d = words, .frameStatuses_d = entries, .reports_d = nullptr },
+        { .word_d          = words,
+          .frameStatuses_d = entries,
+          .reports_d       = reinterpret_cast<uint64_t*>(
+                  reinterpret_cast<std::byte*>(reports) + 4) },
     };
     device.events.clear();
 

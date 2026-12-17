@@ -8,14 +8,136 @@
 #include <memory>
 #include <new>
 
+#include "contrib/gpu/src/common/failure_report.hpp"
+#include "openzl/common/assertion.h"
 #include "openzl/common/errors_internal.h"
+#include "openzl/shared/xxhash.h"
 
 namespace openzl::gpu::testkit {
 namespace {
 
+/// The checks of @c hostChecksumKernel, which report @p kCode.
+template <ZL_ErrorCode kCode>
+struct HostChecksumKernel {
+    static bool accepts(const CodecRunInfo&)
+    {
+        return false;
+    }
+
+    static ZL_Report measure(
+            poly::span<const CodecRunInfo> runs,
+            ShardMeasure& measure)
+    {
+        measure         = {};
+        measure.scratch = { .numDescriptors = runs.size(), .extraBytes = 0 };
+        return ZL_returnSuccess();
+    }
+
+    static ZL_Report choose(
+            poly::span<const ShardMeasure>,
+            BatchChoices& choices)
+    {
+        choices                = {};
+        choices.descriptorSize = sizeof(ChecksumDescriptor);
+        choices.alignment      = alignof(ChecksumDescriptor);
+        return ZL_returnSuccess();
+    }
+
+    static ZL_Report describe(
+            const BatchChoices&,
+            poly::span<const BoundCodecRun> runs,
+            poly::span<std::byte> descriptors_h)
+    {
+        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+        ZL_ERR_IF_NE(
+                descriptors_h.size(),
+                runs.size() * sizeof(ChecksumDescriptor),
+                logicError,
+                "checksum: the checks do not match their descriptors");
+        for (size_t i = 0; i < runs.size(); ++i) {
+            const BoundCodecRun& run = runs[i];
+            ZL_ERR_IF(
+                    run.inputs.size() != 2 || run.info.inputs.size() != 2,
+                    logicError,
+                    "checksum: a check has two inputs");
+            const ChecksumDescriptor check{
+                .data_d = static_cast<const std::byte*>(run.inputs[0].data_d),
+                .size   = run.info.inputs[0].availableStorage.dataBytes,
+                .expected_d =
+                        static_cast<const std::byte*>(run.inputs[1].data_d),
+                .frameIndex = run.info.frameIndex,
+                .code       = static_cast<uint32_t>(kCode),
+                .reportRank = run.info.reportRank,
+            };
+            std::memcpy(
+                    descriptors_h.subspan(i * sizeof(check), sizeof(check))
+                            .data(),
+                    &check,
+                    sizeof(check));
+        }
+        return ZL_returnSuccess();
+    }
+
+    static ZL_Report launch(
+            const BatchChoices&,
+            poly::span<const std::byte> descriptors_h,
+            void*,
+            size_t,
+            FailureOutputs failure,
+            void*)
+    {
+        for (size_t i = 0;
+             i < descriptors_h.size() / sizeof(ChecksumDescriptor);
+             ++i) {
+            ChecksumDescriptor check;
+            std::memcpy(
+                    &check,
+                    descriptors_h.subspan(i * sizeof(check), sizeof(check))
+                            .data(),
+                    sizeof(check));
+            uint32_t stored = 0;
+            for (unsigned b = 0; b < 4; ++b) {
+                stored |= uint32_t{ static_cast<uint8_t>(check.expected_d[b]) }
+                        << (8 * b);
+            }
+            if (static_cast<uint32_t>(XXH3_64bits(check.data_d, check.size))
+                == stored) {
+                continue;
+            }
+            reportDecodeFailureOnHost(
+                    failure,
+                    static_cast<ZL_ErrorCode>(check.code),
+                    check.frameIndex,
+                    check.reportRank);
+        }
+        return ZL_returnSuccess();
+    }
+
+    static constexpr DecodeKernel kKernel = {
+        .name     = kCode == ZL_ErrorCode_compressedChecksumWrong
+                    ? "checksum.compressed.host"
+                    : "checksum.content.host",
+        .accepts  = accepts,
+        .measure  = measure,
+        .choose   = choose,
+        .describe = describe,
+        .launch   = launch,
+    };
+};
+
 class HostMemoryDevice final : public Device {
    public:
-    HostMemoryDevice() : Device(DecodeKernelTable{}) {}
+    HostMemoryDevice() : Device(kernelTable()) {}
+
+    static DeviceKernelTable kernelTable()
+    {
+        DeviceKernelTable kernels{};
+        kernels[UtilityKernel::compressedChecksum] =
+                hostChecksumKernel(ZL_ErrorCode_compressedChecksumWrong);
+        kernels[UtilityKernel::contentChecksum] =
+                hostChecksumKernel(ZL_ErrorCode_contentChecksumWrong);
+        return kernels;
+    }
 
    protected:
     ZL_Report doInitializeDecodeStatuses(
@@ -25,21 +147,20 @@ class HostMemoryDevice final : public Device {
             void*,
             size_t numFrames) override
     {
-        for (size_t f = 0; f < numFrames; ++f) {
-            failure.frameStatuses_d[f] =
-                    frameStatuses_h.empty() ? 0 : frameStatuses_h[f];
-        }
-        if (planningFailure != 0) {
-            // Only the first failure stays, as with the kernels' CAS.
-            uint64_t expected = 0;
-            __atomic_compare_exchange_n(
-                    failure.word_d,
-                    &expected,
-                    planningFailure,
-                    false,
-                    __ATOMIC_RELAXED,
-                    __ATOMIC_RELAXED);
-        }
+        initializeStatusesOnHost(
+                failure,
+                frameStatuses_h.empty() ? nullptr : frameStatuses_h.data(),
+                numFrames,
+                planningFailure);
+        return ZL_returnSuccess();
+    }
+
+    ZL_Report doFinishDecodeStatuses(
+            const FailureOutputs& failure,
+            void*,
+            size_t numFrames) override
+    {
+        finishStatusesOnHost(failure, numFrames);
         return ZL_returnSuccess();
     }
 
@@ -104,6 +225,18 @@ class HostMemoryDevice final : public Device {
 };
 
 } // namespace
+
+const DecodeKernel& hostChecksumKernel(ZL_ErrorCode code)
+{
+    ZL_ASSERT(
+            code == ZL_ErrorCode_compressedChecksumWrong
+                    || code == ZL_ErrorCode_contentChecksumWrong,
+            "checksum: no kernel reports code %d",
+            static_cast<int>(code));
+    return code == ZL_ErrorCode_contentChecksumWrong
+            ? HostChecksumKernel<ZL_ErrorCode_contentChecksumWrong>::kKernel
+            : HostChecksumKernel<ZL_ErrorCode_compressedChecksumWrong>::kKernel;
+}
 
 std::unique_ptr<Device> makeHostMemoryDevice()
 {

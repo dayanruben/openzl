@@ -14,6 +14,7 @@
 #include "contrib/gpu/src/planning/decode_planner.hpp"
 #include "openzl/cpp/DCtx.hpp"
 #include "openzl/cpp/poly/Span.hpp"
+#include "openzl/decompress/gdparams.h"
 #include "openzl/zl_errors.h"
 
 namespace openzl::gpu {
@@ -62,6 +63,12 @@ struct ParsedFrame {
     /// @c ZL_ErrorCode that rejected the frame, which then has no header, no
     /// host ranges, and no chunks.
     uint32_t status = 0;
+    /// Whether the frame header says that the last 4 bytes of each chunk hold
+    /// the chunk's compressed checksum.
+    bool hasCompressedChecksum = false;
+    /// Whether the frame header says that each chunk holds the checksum of
+    /// its decoded output, before the compressed checksum if there is one.
+    bool hasContentChecksum = false;
 };
 
 /**
@@ -264,6 +271,21 @@ Result<std::vector<PreparedGPUChunk>> prepareChunksForPlanning(
 PreparedGpuChunkView viewOf(PreparedGPUChunk& chunk);
 
 /**
+ * The checksums that a decompression verifies on the device, as core's
+ * @c ZL_DParam_checkCompressedChecksum and @c ZL_DParam_checkContentChecksum
+ * select them for its CPU decoder. A frame that stores no such checksum gets
+ * no check.
+ */
+struct ChecksumChecks {
+    /// Verify the checksum of each chunk's compressed bytes, in the device
+    /// copy of the frame that the decode reads.
+    bool compressed = true;
+    /// Verify the checksum of each chunk's decoded output, after the decode
+    /// writes it.
+    bool content = true;
+};
+
+/**
  * Parses each of @p frames and appends it to @p parsed, in order. Waits for
  * the device if a frame has only a device copy.
  *
@@ -300,13 +322,20 @@ ZL_Report parseFrames(
  * the frames at the same time when @p executor is parallel, with one context
  * for each task. When no task throws, the result and the error do not depend
  * on @p executor.
+ *
+ * Core checks the compressed checksum of a chunk before it parses the next
+ * chunk. So if @p checksums checks compressed checksums, and a frame fails
+ * after some of its chunks parsed, the frame fails with
+ * @c compressedChecksumWrong when one of those chunks has a wrong compressed
+ * checksum, hashed on the host. Only this failure path hashes.
  */
 ZL_Report parseFrames(
         const Stream& stream,
         poly::span<const ZL_GPU_Frame> frames,
         ParsedFrames& parsed,
         DCtxPool& pool,
-        const Executor& executor = Executor{});
+        const Executor& executor        = Executor{},
+        const ChecksumChecks& checksums = ChecksumChecks{});
 
 /**
  * Decompresses the chunks of every frame of @p frames on @p stream. Frame i
@@ -335,6 +364,13 @@ ZL_Report parseFrames(
  * statuses do not depend on it: the error is the first call error of the
  * planning tasks in task order, or else the first call error of the frames that
  * plan alone, in frame order.
+ * @param checksums The checksums that the decode verifies. A mismatch reports
+ * its code for its frame, as a kernel reports bad data. The checks run as
+ * batches of the decode: the compressed checks in its first wave, before the
+ * codec batches of that wave, and the content check of a chunk in the wave
+ * after the one that writes the chunk's output. Every check and codec run
+ * carries its rank in core's decode order, so the frame keeps the report that
+ * core makes first, regardless of batch execution order.
  * @returns The number of frames that planning accepted on success,
  * or an error of the whole call, as @c ZL_GPU_DCtx_decompress describes. An
  * empty batch, mismatched spans, or invalid status buffers return
@@ -349,7 +385,8 @@ ZL_Report decompressChunks(
         const ParsedFrames& frames,
         DCtxPool& pool,
         DeviceMemoryProvider& deviceMemory,
-        const Executor& executor = Executor{});
+        const Executor& executor        = Executor{},
+        const ChecksumChecks& checksums = ChecksumChecks{});
 
 /**
  * A GPU decompression context: the C++ form of @c ZL_GPU_DCtx.
@@ -394,6 +431,15 @@ class DCtx {
         memory_ = memory;
     }
 
+    /// Same as @c ZL_GPU_DCtx_setParameter.
+    ZL_Report setParameter(DParam param, int value);
+
+    /// Same as @c ZL_GPU_DCtx_getParameter.
+    int getParameter(DParam param) const;
+
+    /// Same as @c ZL_GPU_DCtx_resetParameters.
+    void resetParameters() noexcept;
+
     /**
      * Same as @c ZL_GPU_DCtx_decompress, with an empty span for no sizes,
      * except that it throws std::bad_alloc or openzl::Exception if an
@@ -415,6 +461,9 @@ class DCtx {
     DeviceMemoryProvider* memory_ = nullptr;
     PerCallDeviceMemoryProvider perCallMemory_;
     DCtxPool dctxPool_;
+    /// The parameters that the caller set, with 0 for a default, as in
+    /// core's @c ZL_DCtx.
+    GDParams params_{};
 };
 
 } // namespace openzl::gpu

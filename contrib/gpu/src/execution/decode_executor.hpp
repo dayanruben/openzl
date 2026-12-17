@@ -62,6 +62,21 @@ struct PlannedDecode {
     AllocationLayout layout;
     /// Decompressed byte size of each final output, in final-output order.
     std::vector<size_t> outputSizes;
+    /**
+     * The checksum checks, which @c shards names after the plan's codec runs:
+     * run @c plan.codecRuns.size() + k is check k. @c checkRuns holds the run
+     * info of each check, whose input spans point into @c checkInputs.
+     */
+    std::vector<PlannedCheck> checks;
+    std::vector<CodecRunInfo> checkRuns;
+    std::vector<InputStreamInfo> checkInputs;
+
+    PlannedDecode()                                    = default;
+    PlannedDecode(const PlannedDecode&)                = delete;
+    PlannedDecode& operator=(const PlannedDecode&)     = delete;
+    PlannedDecode(PlannedDecode&&) noexcept            = default;
+    PlannedDecode& operator=(PlannedDecode&&) noexcept = default;
+    ~PlannedDecode()                                   = default;
 
     /// Total decompressed bytes across all final outputs.
     size_t decompressedSize() const
@@ -74,6 +89,19 @@ struct PlannedDecode {
     }
 };
 
+/** The checksums of one chunk that its decode checks, as core checks them. */
+struct ChunkChecksums {
+    /// Check the chunk's bytes before its last 4 bytes, which hold the
+    /// compressed checksum.
+    bool compressed = false;
+    /// Check the chunk's output against the content checksum, which the chunk
+    /// stores before @c afterContent bytes at its end.
+    bool content     = false;
+    size_t chunkSize = 0;
+    /// 4 if the chunk also stores a compressed checksum, else 0.
+    size_t afterContent = 0;
+};
+
 /**
  * Plans, schedules, and lays out stream storage for @p chunks on @p device.
  *
@@ -83,13 +111,27 @@ struct PlannedDecode {
  *
  * @param device Target device; must outlive the returned @c PlannedDecode.
  * @param chunks Prepared chunks for one or more frames.
+ * @param checksums Empty, or the checksums of each chunk. Each check reports
+ * at its chunk's stage in core's decode order (see @c reportRankOf), so the
+ * frame keeps the report that core makes first, regardless of execution timing.
+ * Compressed checks launch first in wave 0; each content check runs in the wave
+ * after the run that makes its chunk's final output ready so it hashes written
+ * bytes.
+ * @param failedChunk Optional output set to the failing chunk index in
+ * @p chunks when planning fails on a specific chunk, or @c chunks.size()
+ * otherwise.
  * @returns The planned decode, @c temporaryLibraryLimitation if no kernel
- * accepts a run, @c allocation on host OOM, or the first planning, scheduling,
- * binding, storage, or layout error.
+ * accepts a run, the device has no kernel for a checksum, or a content check
+ * has a chunk with more than one output, @c srcSize_tooSmall for a chunk
+ * shorter than its checksums, @c logicError if @p checksums is not empty and
+ * does not have one entry for each chunk, @c allocation on host OOM, or the
+ * first planning, scheduling, binding, storage, or layout error.
  */
 Result<PlannedDecode> planDecodeExecution(
         const Device& device,
-        poly::span<const PreparedGpuChunkView> chunks);
+        poly::span<const PreparedGpuChunkView> chunks,
+        poly::span<const ChunkChecksums> checksums = {},
+        size_t* failedChunk                        = nullptr);
 
 /// Identifies one shard within a list of planned decodes.
 struct ShardRef {
@@ -155,7 +197,9 @@ struct MergedBatches {
  * Merges shards from @p decodes into shared batches, one per (wave, kernel).
  *
  * Wave @c w combines entry @c w of each decode's @c PlannedDecode::waves.
- * Within a wave, batches preserve the order in which kernels first appear.
+ * Within a wave, the batches of the shards that launch first
+ * (@c PlannedShard::launchFirst) come before the other batches. Otherwise,
+ * batches preserve the order in which kernels first appear.
  * For each batch, calls @c DecodeKernel::choose on its shards' measures.
  *
  * Allocates no device memory, so unsupported or invalid decodes fail before
@@ -205,9 +249,12 @@ struct DecodeLaunch {
  * same order.
  * @param scratch_d Combined device scratch buffer aligned and sized per
  * @c merged.scratch. Must remain valid until all decodes complete.
- * @param failure The failure word and the frame status array that every
- * launch gets (see @c DecodeKernel::launch). Must remain valid until all
- * decodes complete.
+ * @param failure The failure word, frame status array, and (when @p merged has
+ * batches) @c reportsWordsOf(numFrames) report words that every launch gets
+ * (see @c DecodeKernel::launch). The caller must enqueue
+ * @c Stream::initializeDecodeStatuses before @c launchDecodes and
+ * @c Stream::finishDecodeStatuses after a successful launch on @p stream, and
+ * keep these buffers valid until finalization completes.
  * @param executor Runs per-decode binding and descriptor writing; only the
  * calling thread touches @p stream.
  * @returns Total decompressed bytes across all outputs of all decodes.
@@ -215,7 +262,8 @@ struct DecodeLaunch {
  * @c integerOverflow, a kernel @c describe error, or @c parameter_invalid if:
  * - @p launches.size() does not match the number of decodes in @p merged.
  * - @p scratch_d is smaller than @c merged.scratch or misaligned.
- * - @p failure does not meet @c hasValidFailureOutputs.
+ * - @p failure does not meet @c hasValidFailureOutputs, or, when @p merged has
+ *   no batches, @c hasValidStatusOutputs.
  * - Any launch has the wrong chunk or output count, a misaligned output
  *   buffer, or an undersized/misaligned workspace.
  * After launch begins, returns @c allocation or a device error; earlier work

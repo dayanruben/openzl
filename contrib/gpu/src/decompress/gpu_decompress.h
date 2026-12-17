@@ -7,6 +7,7 @@
 
 #include "contrib/gpu/src/common/gpu_executor.h"
 #include "openzl/zl_common_types.h" // ZL_OpaquePtr
+#include "openzl/zl_decompress.h"   // ZL_DParam
 #include "openzl/zl_errors.h"       // ZL_Report
 #include "openzl/zl_portability.h"  // ZL_NOEXCEPT_FUNC_PTR
 
@@ -179,6 +180,38 @@ void ZL_GPU_DCtx_refMemoryProvider(
         ZL_GPU_MemoryProvider* memory);
 
 /**
+ * @brief Sets a decompression parameter of the context, as
+ * `ZL_DCtx_setParameter` does for core's CPU decoder.
+ *
+ * The GPU decoder reads `ZL_DParam_checkCompressedChecksum` and
+ * `ZL_DParam_checkContentChecksum`. Each check runs if its parameter is
+ * `ZL_TernaryParam_enable` or 0, the default, so both run by default, as in
+ * core. A check also needs a frame that stores its checksum. As in core, the
+ * parameters return to their defaults after a call of
+ * `ZL_GPU_DCtx_decompress` that returns success, unless
+ * `ZL_DParam_stickyParameters` is 1. A frame that fails in planning or on the
+ * device does not keep the parameters; a call error does. The context stores
+ * `ZL_DParam_enableCodecFusion`, which has no effect on the GPU.
+ *
+ * @return Success, or an error for a parameter that core does not know.
+ */
+ZL_Report
+ZL_GPU_DCtx_setParameter(ZL_GPU_DCtx* dctx, ZL_DParam param, int value);
+
+/**
+ * @brief Reads a parameter of the context, as `ZL_DCtx_getParameter` does.
+ *
+ * @return The value set for @p param, or 0 if it is unset or unknown.
+ */
+int ZL_GPU_DCtx_getParameter(const ZL_GPU_DCtx* dctx, ZL_DParam param);
+
+/**
+ * @brief Returns every parameter of the context to its default, as
+ * `ZL_DCtx_resetParameters` does.
+ */
+ZL_Report ZL_GPU_DCtx_resetParameters(ZL_GPU_DCtx* dctx);
+
+/**
  * One compressed frame, in device memory, in host memory, or in both.
  *
  * At least one copy must be non-NULL, and two copies must hold the same bytes.
@@ -211,10 +244,18 @@ typedef struct {
      * of the context's device, aligned to 8 bytes. A kernel that finds bad
      * data in frame i sets the word to `((uint64_t)code << 32) | i`, where
      * `code` is a `ZL_ErrorCode` other than 0, such as
-     * `ZL_ErrorCode_corruption`. Planning reports a broken frame the same way,
-     * in stream order before the decode (see `ZL_GPU_DCtx_decompress`). Each
-     * report sets the word only if the word holds 0, so the first failure
-     * stays. `ZL_GPU_failureIsSet`, `ZL_GPU_failureCode`, and
+     * `ZL_ErrorCode_corruption`. Planning reports a broken frame the same way
+     * (see `ZL_GPU_DCtx_decompress`). If several frames of a call fail, the
+     * word names the lowest frame index among them, with the code of that
+     * frame's entry of `frameStatuses_d`. The order in which the kernels run
+     * does not change the result. The call's work sets the word in stream
+     * order, at the end of the call's work when the call launches a kernel,
+     * and before the decode otherwise. A call changes the word only if the
+     * word held 0 before the call, so when calls run in order on one stream
+     * (or with an explicit stream dependency), the earlier call's report
+     * stays; across unordered streams, the first call to finalize claims the
+     * word.
+     * `ZL_GPU_failureIsSet`, `ZL_GPU_failureCode`, and
      * `ZL_GPU_failureFrameIndex` decode a value of the word. The word only
      * reports: the decoder never reads, clears, or waits for it, and a set
      * word does not stop or cancel the kernels that follow. The caller must
@@ -234,13 +275,18 @@ typedef struct {
     uint64_t* failure_d;
     /**
      * Required. The frame status array of the call: one `uint32_t` per frame
-     * in device memory of the context's device, aligned to 4 bytes. The call
-     * initializes the array in stream order: entry i is 0 for a planned frame,
+     * in device memory of the context's device, aligned to 4 bytes. The call's
+     * work writes the array in stream order: entry i is 0 for a planned frame,
      * or the code that rejected frame i, for a frame that needs the CPU and
      * for a broken frame. A kernel that finds bad data in a
-     * planned frame sets the frame's entry to the code, only if the entry
-     * holds 0. Keep the array valid until the work of the call completes, and
-     * read it only after that work completes.
+     * planned frame sets the frame's entry to the code. If several reports
+     * reach one frame, the entry keeps the report that core's CPU decoder
+     * makes first: core decodes the chunks of a frame in order, and in each
+     * chunk it checks the compressed checksum, runs the decoder of each node
+     * in node order, and checks the content checksum. Among the reports of
+     * one decoder run, the lowest code stays. The order in which the kernels
+     * run does not change the result. Keep the array valid until the work of
+     * the call completes, and read it only after that work completes.
      */
     uint32_t* frameStatuses_d;
     /**
@@ -298,12 +344,29 @@ static inline uint32_t ZL_GPU_failureFrameIndex(uint64_t failure)
  * from the provider that the context references, by default the built-in
  * per-call provider (see `ZL_GPU_DCtx_refMemoryProvider`). The context keeps
  * no device memory between calls. The caller chooses the provider, so the
- * caller decides whether the memory outlives the call.
+ * caller decides whether the memory outlives the call. A call that checks
+ * checksums also takes device memory for the checks, even when every frame is
+ * stored: the descriptor of each check, and for each check of more than
+ * 64 KiB, about 64 bytes of scratch for each KiB that it checks.
  *
  * Each frame has one of four outcomes:
  * - Planned: the call enqueues the decode of frame i. A kernel that finds bad
  *   data in the frame reports it in the failure word and in the frame's entry
- *   of `frameStatuses_d`. A planned frame is not a decoded frame.
+ *   of `frameStatuses_d`. If the frame stores checksums, the call also checks
+ *   them on the device, as core's CPU decoder does by default: the checksum
+ *   of each chunk's compressed bytes, on the bytes that the decode reads, and
+ *   the checksum of each chunk's decoded output, after the decode writes it.
+ *   `ZL_DParam_checkCompressedChecksum` and `ZL_DParam_checkContentChecksum`
+ *   can turn each check off (see `ZL_GPU_DCtx_setParameter`). A mismatch
+ *   reports `compressedChecksumWrong` or `contentChecksumWrong` in the same
+ *   way, and the frame is broken. Core checks the compressed
+ *   checksum of a chunk before it decodes the chunk, and the content checksum
+ *   after it, so the frame keeps the report that core makes first: a wrong
+ *   compressed checksum wins over every report of its chunk and of later
+ *   chunks, and a codec report wins over the content mismatch of its chunk.
+ *   A content mismatch with an intact compressed checksum can come from a GPU
+ * decode bug: a caller that wants to recover such a frame can decode it again
+ * on the CPU. A planned frame is not a decoded frame.
  * - Needs the CPU: the GPU path cannot decode frame i, but the CPU can.
  *   Reasons include a frame format version below 21
  *   (`formatVersion_unsupported`), a codec without a GPU kernel, a custom
@@ -327,8 +390,17 @@ static inline uint32_t ZL_GPU_failureFrameIndex(uint64_t failure)
  *   in its buffer (`dstCapacity_tooSmall`), also an empty buffer with a NULL
  *   address. The call reports such a frame as a kernel reports bad data:
  *   entry i of `frameStatuses_d` holds the code, and the failure word gets it
- *   in stream order before the decode. Entry i of `cpuFallback_h` is 0,
- *   because the CPU cannot decode the frame either.
+ *   in stream order. Entry i of `cpuFallback_h` is 0,
+ *   because the CPU cannot decode the frame either. If the call checks
+ *   compressed checksums, the host then hashes chunks of a frame that the
+ *   parser or a planner of its decode graph rejects, as core checks them
+ *   before the failure. If the parser rejects a chunk, a wrong checksum of an
+ *   earlier chunk gives `compressedChecksumWrong`. If a planner rejects a
+ *   chunk, a wrong checksum of that chunk or an earlier chunk gives the same
+ *   code. For a frame whose decode plans, `dstCapacity_tooSmall` stays also
+ *   with a wrong checksum, because core checks the buffers at the start of a
+ *   frame. A frame that the parser or a planner rejects reports that failure
+ *   also if its buffer is too small, where core reports `dstCapacity_tooSmall`.
  *   The code alone gives the outcome of a frame that the call does not plan:
  *   a code of this list means broken, and every other code means that the
  *   frame needs the CPU.
@@ -361,8 +433,8 @@ static inline uint32_t ZL_GPU_failureFrameIndex(uint64_t failure)
  *     if (ZL_GPU_failureIsSet(word)) {
  *         // Planning or a kernel found a broken frame:
  *         // ZL_GPU_failureCode(word) and ZL_GPU_failureFrameIndex(word)
- *         // name the first report, and frameStatuses_d names each failed
- *         // frame.
+ *         // name the lowest frame that failed, and frameStatuses_d names
+ *         // each failed frame.
  *     }
  *
  * A consumer on the GPU does not need the host wait. A kernel that the caller
@@ -390,11 +462,12 @@ static inline uint32_t ZL_GPU_failureFrameIndex(uint64_t failure)
  * Use an output only after the work on @p stream completes without a runtime
  * error. Then the output of a planned frame is usable if its entry of
  * `frameStatuses_d` is 0. A word of 0 does not prove that the
- * frames are intact: the decoder does not verify checksums on the GPU, and the
- * kernels find only some corruption. If the caller knows the decompressed size
- * of a planned frame, it must compare @p dstSizes[i] with that size, and
- * decode the frame on the CPU if the sizes differ. A corrupt header can
- * declare a smaller size, which passes the capacity check.
+ * frames are intact: a frame can store no checksum, the context's parameters
+ * can turn the checks off, and the kernels find only some corruption. If the
+ * caller knows the decompressed size of a planned frame, it must compare @p
+ * dstSizes[i] with that size, and decode the frame on the CPU if the sizes
+ * differ. A corrupt header can declare a smaller size, which passes the
+ * capacity check.
  *
  * @param dstSizes Receives the decompressed size of each frame, or NULL. The
  * size of a rejected frame is 0. A size of 0 does not identify a rejected

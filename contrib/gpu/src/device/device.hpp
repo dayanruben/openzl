@@ -74,7 +74,8 @@ class Stream {
      * Enqueues a batch decode with @p kernel on this stream and returns
      * without waiting for the device. Empty @p descriptors_h is a no-op.
      *
-     * @p kernel must come from this device's @c chooseDecodeShards.
+     * @p kernel must come from this device's @c chooseDecodeShards or
+     * @c utilityKernel.
      * @p scratch_d must hold @p scratchBytes bytes laid out per
      * @c BatchChoices, and @p failure holds the failure word and the frame
      * status array, as @c DecodeKernel::launch describes. @p descriptors_h may
@@ -152,11 +153,14 @@ class Stream {
      * @p failure in stream order: @p numFrames entries, 0 for a planned frame
      * or the code that rejected the frame. If @p planningFailure is not 0,
      * also sets the failure word to it in stream order, only if the word
-     * holds 0, as a kernel report does.
+     * holds 0. If @p failure has report state (@c FailureOutputs::reports_d,
+     * @c reportsWordsOf(numFrames) words), it clears that state instead of
+     * setting the word, and @c finishDecodeStatuses writes the word and the
+     * statuses of the planned frames at the end of the call.
      *
      * An empty @p frameStatuses_h means that every frame planned. Otherwise
      * the span has one entry per frame. @p failure must meet
-     * @c hasValidFailureOutputs, and its buffers must stay valid until the
+     * @c hasValidStatusOutputs, and its buffers must stay valid until the
      * work on this stream completes, also after an error. The host span can be
      * reused when this call returns. With no frames, it enqueues nothing.
      * More than @c UINT32_MAX frames return @c parameter_invalid.
@@ -166,6 +170,18 @@ class Stream {
             poly::span<const uint32_t> frameStatuses_h,
             size_t numFrames,
             uint64_t planningFailure) const;
+
+    /**
+     * Writes the frame statuses and the failure word of @p failure, for
+     * @p numFrames frames, from its report state in stream order, as the last
+     * step of a call (see @c common/failure_report.hpp). Without report
+     * state, or with no frames, it enqueues nothing. @p failure must meet
+     * @c hasValidStatusOutputs. More than @c UINT32_MAX frames return
+     * @c parameter_invalid.
+     */
+    ZL_Report finishDecodeStatuses(
+            const FailureOutputs& failure,
+            size_t numFrames) const;
 
     /**
      * Sets @p branches to @p count streams of this device, whose work starts
@@ -263,10 +279,16 @@ class Device {
             poly::span<const CodecRunInfo> runs,
             std::vector<DecodeShard>& shards) const;
 
+    /**
+     * This device's utility kernel of @p kind, or null if the device does not
+     * have it. The pointer remains valid for the lifetime of this @c Device.
+     */
+    const DecodeKernel* utilityKernel(UtilityKernel kind) const;
+
    protected:
-    /// @p decodeKernels lists this runtime's kernels for each codec. It does
-    /// not change after construction.
-    explicit Device(DecodeKernelTable decodeKernels) noexcept;
+    /// @p kernels lists this runtime's kernels for each codec and its utility
+    /// kernels. It does not change after construction.
+    explicit Device(DeviceKernelTable kernels) noexcept;
 
     /**
      * Checks that @p native, a non-null native stream, belongs to this device.
@@ -294,6 +316,10 @@ class Device {
             uint64_t planningFailure,
             void* native,
             size_t numFrames) = 0;
+    virtual ZL_Report doFinishDecodeStatuses(
+            const FailureOutputs& failure,
+            void* native,
+            size_t numFrames) = 0;
 
     // Concurrent streams. The default has none: every branch is the parent's
     // native stream, and joining does nothing. @c doJoin must not throw, and
@@ -319,6 +345,7 @@ class Device {
     friend class Stream;
 
     DecodeKernelTable decodeKernels_;
+    UtilityKernelTable utilityKernels_;
 };
 
 } // namespace openzl::gpu
