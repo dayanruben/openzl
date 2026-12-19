@@ -3,7 +3,9 @@
 #include "contrib/gpu/src/device/cuda_kernel_table.hpp"
 
 #include "contrib/gpu/src/checksum/cuda_checksum.hpp"
+#include "contrib/gpu/src/codecs/divide_by/decode_divide_by_cuda.hpp"
 #include "contrib/gpu/src/codecs/float_deconstruct/decode_float_deconstruct_cuda.hpp"
+#include "contrib/gpu/src/codecs/zigzag/decode_zigzag_cuda.hpp"
 #include "contrib/gpu/src/codecs/zstd/decode_zstd_cuda.hpp"
 #include "openzl/common/wire_format.h"
 
@@ -30,6 +32,8 @@ DeviceKernelTable cudaKernelTable(const CudaDeviceOptions& options)
     setKernels(
             table[ZL_StandardTransformID_float_deconstruct],
             floatDeconstructCudaKernels());
+    setKernels(table[ZL_StandardTransformID_zigzag], zigzagCudaKernels());
+    setKernels(table[ZL_StandardTransformID_divide_by], divideByCudaKernels());
     setKernels(
             table[ZL_StandardTransformID_zstd],
             zstdCudaKernels(options.zstdMatchResolution));
