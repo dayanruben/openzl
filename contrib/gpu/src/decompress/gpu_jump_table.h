@@ -17,13 +17,15 @@ extern "C" {
  * more than one chunk, right after its end-of-frame marker. It holds the
  * frame's chunk directory: the frame header size, and for each chunk its
  * size, the size of its formal header, and the size of its transform headers.
- * With it, a GPU decoder can find the chunks of a frame in device memory, and
- * copy their headers to the host, without a walk of the chunk headers. A frame
- * has at most one trailer, and only a frame of format 21 or later can have
- * one. A reader checks what it uses against the frame. Core does not know the
- * trailer, and the GPU decoder does not read it yet, so a caller passes them
- * the size from `ZL_GPU_getFrameSizeWithoutJumpTable`. The format is not
- * stable.
+ * With it, the GPU decoder finds the chunks of a frame in device memory, and
+ * copies their headers to the host, without a walk of the chunk headers. A
+ * frame has at most one trailer, and only a frame of format 21 or later can
+ * have one. A reader checks what it uses against the frame. The GPU decoder
+ * removes the trailer, and plans a frame without a host copy from its table.
+ * `ZL_GPU_Frame` says what the GPU decoder does with a frame whose table it
+ * cannot use or whose table does not match the frame. Core does not know the
+ * trailer, so a CPU decoder must pass the size from
+ * `ZL_GPU_getFrameSizeWithoutJumpTable`. The format is not stable.
  */
 
 /**
@@ -39,8 +41,8 @@ ZL_Report ZL_GPU_jumpTableSize(const void* frame_h, size_t frameSize);
 /**
  * @brief Writes the jump table of a frame.
  *
- * Append the written bytes right after the frame. A reader of the table then
- * reads the frame and its table together: `frameSize` plus the returned size.
+ * Append the written bytes right after the frame. The frame and its table then
+ * form one GPU frame of `frameSize` plus the returned size.
  *
  * @param frame_h One complete frame in host memory, without a jump table.
  * @return The size written, 0 for a frame of one chunk, which gets no table,

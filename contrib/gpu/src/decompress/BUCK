@@ -19,12 +19,14 @@ cpp_library(
     srcs = [
         "gpu_decompress.cpp",
         "jump_table.cpp",
+        "jump_table_fetch.cpp",
     ],
     headers = relative_headers([
         "gpu_decompress.h",
         "gpu_decompress.hpp",
         "gpu_jump_table.h",
         "jump_table.hpp",
+        "jump_table_fetch.hpp",
     ])
     | {
         "gpu_decompress.h": "gpu_decompress.h",
@@ -73,6 +75,7 @@ cpp_library(
     headers = relative_headers(["tests/decompress_on_gpu.h"]),
     header_namespace = "",
     deps = [
+        "../../testkit:jump_table_frame",
         "../common:cuda_error",
         "../common:cuda_raii",
         ":decompress_cuda",
@@ -105,6 +108,7 @@ cpp_unittest(
     deps = [
         "../../testkit:host_frame",
         "../../testkit:host_memory_device",
+        "../../testkit:jump_table_frame",
         "../../testkit:testkit",
         "../../testkit:thread_pool_executor",
         "../codecs/zstd:zstd_test_frames",
@@ -128,37 +132,47 @@ cpp_unittest(
     ],
 )
 
-# Temporary full-frame D2H discovery path. Keep its GPU-dependent coverage
-# separate so both the implementation and test can be removed together.
+# A frame whose planning reads the start of stored streams apart from each
+# other.
+cpp_library(
+    # @autodeps-skip
+    name = "two_stream_zstd_frame",
+    headers = relative_headers(["tests/two_stream_zstd_frame.h"]),
+    header_namespace = "",
+    exported_deps = [
+        "../../../..:zstronglib",
+        "../../../../cpp:openzl_cpp",
+        "../../testkit:testkit",
+    ],
+)
+
 cpp_unittest(
     # @autodeps-skip
-    name = "gpu_decompress_full_copy_test",
-    srcs = ["tests/GpuDecompressFullCopyTest.cu"],
-    keep_gpu_sections = True,
-    labels = [tpx_labels.serialize]
-    + ci.labels(
-        ci.replace({ci.linux(ci.dev()): ci.linux(ci.mode("fbcode//mode/dev-nosan"))}),
-        ci.remove(ci.linux(ci.coverage(ci.mode("fbcode//mode/dev-cov")))),
-    ),
+    name = "jump_table_decode_test",
+    srcs = ["tests/JumpTableDecodeTest.cpp"],
     network_access = network_access_utils.none(),
-    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
-    remote_execution = re_test_utils.remote_execution(
-        platform = "gpu-remote-execution",
-        use_case = "tpx-default",
-    ),
-    target_compatible_with = sanitizers.sanitizer_enabled(
-        no = [],
-        yes = ["ovr_config//:none"],
-    ),
     deps = [
-        "../../testkit:host_frame",
+        "../../testkit:host_memory_device",
         "../../testkit:testkit",
-        "../common:cuda_raii",
-        "../device:cuda_device",
+        "../common:executor",
         "fbsource//third-party/googletest:gtest",
         ":decompress",
     ],
-    external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "jump_table_fetch_test",
+    srcs = ["tests/JumpTableFetchTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
+        "../../testkit:host_frame",
+        "../../testkit:host_memory_device",
+        "../../testkit:testkit",
+        "fbsource//third-party/googletest:gtest",
+        ":decompress",
+        ":two_stream_zstd_frame",
+    ],
 )
 
 cpp_unittest(
@@ -190,6 +204,38 @@ cpp_unittest(
     external_deps = [("cuda", None, "cuda-lazy")],
 )
 
+# The jump table gather kernel on a GPU.
+cpp_unittest(
+    # @autodeps-skip
+    name = "jump_table_gather_cuda_test",
+    srcs = ["tests/JumpTableGatherCudaTest.cpp"],
+    keep_gpu_sections = True,
+    labels = [tpx_labels.serialize]
+    + ci.labels(
+        ci.replace({ci.linux(ci.dev()): ci.linux(ci.mode("fbcode//mode/dev-nosan"))}),
+        ci.remove(ci.linux(ci.coverage(ci.mode("fbcode//mode/dev-cov")))),
+    ),
+    network_access = network_access_utils.none(),
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        use_case = "tpx-default",
+    ),
+    target_compatible_with = sanitizers.sanitizer_enabled(
+        no = [],
+        yes = ["ovr_config//:none"],
+    ),
+    deps = [
+        "../../testkit:host_memory_device",
+        "../../testkit:testkit",
+        "../common:cuda_raii",
+        "../device:cuda_device",
+        "fbsource//third-party/googletest:gtest",
+        ":decompress",
+        ":two_stream_zstd_frame",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
+
 # Full decodes through ZL_CUDA_decompress on a GPU.
 cpp_unittest(
     # @autodeps-skip
@@ -212,6 +258,7 @@ cpp_unittest(
         yes = ["ovr_config//:none"],
     ),
     deps = [
+        "../../testkit:jump_table_frame",
         "../../testkit:testkit",
         "../codecs/float_deconstruct:bf16_test_frames",
         "../codecs/zstd:zstd_test_frames",
@@ -222,6 +269,7 @@ cpp_unittest(
         ":corrupt_frames",
         ":decompress_cuda",
         ":decompress_on_gpu",
+        ":two_stream_zstd_frame",
     ],
     external_deps = [("cuda", None, "cuda-lazy")],
 )
